@@ -11,6 +11,25 @@ Race, train, chase records, get recruited and sign with a college.
 - Click **Click to play** and the game goes full screen. In Chrome, hold **Esc** to leave full screen.
 - Your career saves in your browser on that computer.
 
+## Ways to play
+
+Pick these from the title screen. Nothing in them counts toward your career.
+
+- **Career**: four years of high school, then college.
+- **Quick Race**: choose a course, distance, weather and field, then race one of six levels (Freshman to Olympian) or your own career runner.
+- **Daily Challenge**: the same race for everyone each day. Beat the bronze, silver and gold times, and keep your streak going. The day follows your computer's own date.
+- **Two Players**: race a friend on one keyboard, side by side on a split screen.
+
+### Two players on one keyboard
+
+| | Effort | Move | Kick |
+| --- | --- | --- | --- |
+| Player 1 | W / S | A / D | Left Shift (hold) |
+| Player 2 | Up / Down | Left / Right | Space (hold) |
+
+- Some laptop keyboards can't register lots of keys held down at once, so a key may sometimes not register.
+- On Windows, tapping Shift five times fast can pop up Sticky Keys. Hold the kick instead of tapping it.
+
 ## Controls
 
 | Key | What it does |

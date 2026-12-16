@@ -66,6 +66,7 @@ button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);
       <li><b>Q</b> quick-sim a race</li>
       <li><b>P</b> pause</li>
       <li><b>Esc</b> back / save &amp; quit</li>
+      <li><b>Two players:</b> W/A/S/D + Left Shift vs arrows + Space</li>
     </ul>
     <p class="hint" id="fshint"></p>
   </div>
@@ -219,7 +220,8 @@ const KQ = [], HELD = new Set();
 let MODS = 0, running = false;
 const SPECIAL = { Enter: [13, '\r'], Escape: [27, '\x1b'], ' ': [32, ' '], Spacebar: [32, ' '], Tab: [9, '\t'],
   Backspace: [8, '\b'], ArrowUp: [1073741906, ''], ArrowDown: [1073741905, ''], ArrowLeft: [1073741904, ''], ArrowRight: [1073741903, ''] };
-const keyInfo = e => SPECIAL[e.key] || (e.key.length === 1 ? [e.key.toLowerCase().charCodeAt(0), e.key] : null);
+const BY_CODE = { ShiftLeft: [1073742049, ''], ShiftRight: [1073742053, ''] };   // the two Shift keys are different buttons
+const keyInfo = e => BY_CODE[e.code] || SPECIAL[e.key] || (e.key.length === 1 ? [e.key.toLowerCase().charCodeAt(0), e.key] : null);
 addEventListener('keydown', e => {
   if (!running || e.ctrlKey || e.metaKey) return;
   const k = keyInfo(e); if (!k) return;
@@ -290,6 +292,8 @@ const LOCAL_KEY = 'xc-career-save-v1', CHUNK = 150000;
 const SAVE = { db: null, uid: null, cloud: false, meta: null, pending: null, busy: false };
 const localGet = () => { try { return localStorage.getItem(LOCAL_KEY); } catch (e) { return null; } };
 const localSet = s => { try { localStorage.setItem(LOCAL_KEY, s); return true; } catch (e) { return false; } };
+const EXTRAS_KEY = 'xc-extras-v1';     // Quick Race / Two Players setups and Daily Challenge results: this browser only
+const extrasGet = () => { try { return localStorage.getItem(EXTRAS_KEY); } catch (e) { return null; } };
 const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
 const docPath = name => 'data/users/' + SAVE.uid + '/' + name;
 
@@ -350,6 +354,11 @@ window.XC = {
     else status(local ? 'Saved in this browser at ' + timeNow() : 'Could not save in this browser.');
   },
   toast(s) { status(s); },
+  persistExtras(s) { try { localStorage.setItem(EXTRAS_KEY, s); } catch (e) {} },
+  today() {                       // the player's own calendar date, for the Daily Challenge
+    const d = new Date(), two = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
+  },
 };
 
 // ===================================================================== start up
@@ -367,6 +376,24 @@ if SAVE_B64:
             f.write(zlib.decompress(base64.b64decode(SAVE_B64)))
     except Exception as e:
         print("could not restore save:", e)
+
+if EXTRAS_JSON:
+    try:
+        with open(xc.EXTRAS_PATH, "w") as f:
+            f.write(EXTRAS_JSON)
+    except OSError as e:
+        print("could not restore extras:", e)
+
+_orig_save_extras = xc.save_extras
+def _save_extras(d):
+    _orig_save_extras(d)
+    try:
+        with open(xc.EXTRAS_PATH) as f:
+            XC.persistExtras(f.read())
+    except OSError:
+        pass
+xc.save_extras = _save_extras
+xc.today_str = lambda: str(XC.today())
 
 _orig_save = xc.Game.save
 def _save(self):
@@ -457,6 +484,7 @@ async function boot() {
     step('Building your runner (step 3 of 3)…', 85);
     await new Promise(r => setTimeout(r, 30));
     py.globals.set('SAVE_B64', save.data || '');
+    py.globals.set('EXTRAS_JSON', extrasGet() || '');
     py.runPython(BOOT);
     const frame = py.globals.get('frame');
     step('Ready', 100);

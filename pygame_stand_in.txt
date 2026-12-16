@@ -18,6 +18,7 @@ KMOD_CTRL, KMOD_ALT = 192, 768
 
 K_BACKSPACE, K_TAB, K_RETURN, K_ESCAPE, K_SPACE = 8, 9, 13, 27, 32
 K_RIGHT, K_LEFT, K_DOWN, K_UP = 1073741903, 1073741904, 1073741905, 1073741906
+K_LSHIFT, K_RSHIFT = 1073742049, 1073742053
 for _c in "abcdefghijklmnopqrstuvwxyz":
     globals()["K_" + _c] = ord(_c)
 for _c in "0123456789":

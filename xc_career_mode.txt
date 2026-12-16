@@ -56,6 +56,7 @@ import sys
 import os
 import json
 import csv
+import datetime
 
 try:
     import pygame
@@ -511,6 +512,7 @@ if getattr(sys, "frozen", False):      # packaged .exe: keep saves and CSV files
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SAVE_PATH = os.path.join(SCRIPT_DIR, "xc_career_save.json")
+EXTRAS_PATH = os.path.join(SCRIPT_DIR, "xc_extras.json")    # Quick Race / Daily / Two Players: never the career
 COLOR_OVERRIDE = {}
 
 
@@ -1652,16 +1654,37 @@ class Runner:
         self.eff = 1.0         # effort right now
         self.db = 0.0          # energy drain at 100% effort on flat ground, per second
         self.endu = 1.0
+        self.tag = None        # "P1" / "P2" in a two-player race
 
 
 KICK_RANGE = {"400": (0, 0), "800": (150, 260), "1500": (200, 420), "1600": (200, 420), "1609": (200, 420),
               "3000": (300, 600), "3200": (300, 600), "5000": (400, 800), "10000": (500, 1000)}
 
 
+class Human:
+    """One person racing: their runner and everything about how they are running it right now."""
+    def __init__(self, runner, stats):
+        self.r, self.stats = runner, stats
+        self.exp = self.drain_base = self.kick_mult = 1.0
+        self.p_hills, self.p_endu, self.energy0 = 50, 1.0, 100.0
+        self.plan_effort, self.kick_zone = 1.0, 0.0
+        self.effort = 1.0
+        self.kicking = self.boxed = self.bonk = False
+        self.draft = 0.0
+        self.headwind = 0.0
+        self.popup, self.popup_t = None, 0.0
+        self.next_mark = 1
+        self.place = 1
+        self.parallax = 0.0
+        self.fin = False           # finish place and popup handled
+
+
 class Race:
-    def __init__(self, meet, course, runners, player, gender, stats, wx, ev=None):
-        self.meet, self.c, self.R, self.p = meet, course, runners, player
-        self.gender, self.stats, self.wx = gender, stats, wx
+    def __init__(self, meet, course, runners, player, gender, stats, wx, ev=None, more=()):
+        self.meet, self.c, self.R = meet, course, runners
+        self.humans = [Human(player, stats)] + [Human(r, st) for r, st in more]
+        self.focus = 0             # which human the old single-player fields read (the split view moves it)
+        self.gender, self.wx = gender, wx
         self.ev = ev
         self.track = course.track
         self.dist = course.dist
@@ -1686,11 +1709,13 @@ class Race:
                     lo, hi = KICK_RANGE[ev]
                     r.kick_dist = rng.uniform(lo, hi) if hi else 0
         # race-day form: fatigue costs speed, a taper (recovery week) adds it
-        player.vb *= stats.get("form", 1.012 if stats.get("fresh") else 1.0)
-        self.exp = self.dist / player.vb
+        for h in self.humans:
+            h.r.vb *= h.stats.get("form", 1.012 if h.stats.get("fresh") else 1.0)
+            h.exp = self.dist / h.r.vb
+            h.drain_base = 98.0 / h.exp
+            h.kick_mult = 1.04 + h.stats.get("kick", 50) * 0.0012     # 50 = 110%, 100 = 116%
+        self.exp = min(h.exp for h in self.humans)     # the race clock runs at the faster human's pace
         self.ts = clamp(self.exp / TARGET_SECS[ev or "xc"], 1.0, 12.0)
-        self.drain_base = 98.0 / self.exp
-        self.kick_mult = 1.04 + stats.get("kick", 50) * 0.0012     # 50 = 110%, 100 = 116%
         # energy plans
         ai_bins = plan_bins(course, wx, 50)
         for r in runners:
@@ -1699,22 +1724,17 @@ class Race:
             if not r.player:
                 r.e0 = plan_effort(ai_bins, self.dist, [self.ai_shape(r, mid) for mid, _, _ in ai_bins],
                                    AI_ENERGY_BUDGET)
-        self.p_hills = stats.get("hills", 50)
-        self.p_endu = endu_factor(stats.get("endurance", 50))
-        self.energy0 = clamp(float(stats.get("energy0", 100.0)), 5.0, 100.0)
-        player.energy = self.energy0
-        self.plan_effort, self.kick_zone = player_plan(course, wx, stats)
-        self.effort = self.plan_effort      # start at an even pace that this course allows
-        self.kicking = self.boxed = self.bonk = False
-        self.draft = 0.0
-        self.headwind = 0.0
+        for h in self.humans:
+            h.p_hills = h.stats.get("hills", 50)
+            h.p_endu = endu_factor(h.stats.get("endurance", 50))
+            h.energy0 = clamp(float(h.stats.get("energy0", 100.0)), 5.0, 100.0)
+            h.r.energy = h.energy0
+            h.plan_effort, h.kick_zone = player_plan(course, wx, h.stats)
+            h.effort = h.plan_effort      # start at an even pace that this course allows
+            h.place = len(runners)
         self.state = "countdown"
         self.cd = 3.6
         self.post = 0.0
-        self.popup, self.popup_t = None, 0.0
-        self.next_mark = 1
-        self.place = len(runners)
-        self.parallax = 0.0
         self.flash = 0.0
         self.arrange_start()
 
@@ -1735,6 +1755,7 @@ class Race:
                     r.d = 0.0 if k < 12 else -1.5
                 r.base_u = -0.8
                 r.target_u = r.u
+            self.pair_humans()
             return
         teams = {}
         for r in self.R:
@@ -1755,6 +1776,24 @@ class Race:
         mates = [r for r in self.R if abs(r.d - self.p.d) < 0.01]
         best = min(mates, key=lambda r: abs(r.u))
         best.u, self.p.u = self.p.u, best.u
+        self.pair_humans()
+
+    def pair_humans(self):
+        """Two players start side by side: each other human takes the spot in the first player's row
+        nearest to them, and the computer runner who had it takes the human's old spot."""
+        lead = self.humans[0].r
+        for h in self.humans[1:]:
+            r = h.r
+            spots = [o for o in self.R if abs(o.d - lead.d) < 0.01 and (o is r or not o.player)]
+            if not spots:
+                continue
+            o = min(spots, key=lambda o: (abs(o.u - lead.u), o.u))
+            if o is r:
+                continue
+            o.u, r.u = r.u, o.u
+            o.d, r.d = r.d, o.d
+            o.target_u, r.target_u = r.target_u, o.target_u
+            o.lane, r.lane = r.lane, o.lane
 
     # -------------------------------------------------------------- physics
     def wind_at(self, d):
@@ -1813,21 +1852,24 @@ class Race:
         r.energy = clamp(r.energy - r.db * drain_mult(r.eff * slowed, env) * r.endu * dt, 0.0, 100.0)
 
     def update(self, dt, inp):
+        """Advance the race. `inp` is one input dict, or a list of them, one per human."""
         if self.state == "countdown":
             self.cd -= dt
             if self.cd <= 0:
                 self.state = "run"
             return
-        c, p = self.c, self.p
+        c = self.c
+        inps = [inp] if isinstance(inp, dict) else list(inp)
         sdt = dt * self.ts
         self.clock += sdt
-        if self.popup_t > 0:
-            self.popup_t -= dt
+        for h in self.humans:
+            if h.popup_t > 0:
+                h.popup_t -= dt
         order = sorted(self.R, key=lambda r: r.d)
         pos = {id(r): k for k, r in enumerate(order)}
         # ---------------- AI
         for k, r in enumerate(order):
-            if r is p or (r.done and r.d > self.dist + 60):
+            if r.player or (r.done and r.d > self.dist + 60):
                 continue
             v_free = self.ai_speed(r) * (0.5 if r.done else 1.0)
             v = v_free
@@ -1861,33 +1903,58 @@ class Race:
             r.target_u += (want - r.target_u) * min(1.0, dt * 0.6)
             r.u += clamp(r.target_u - r.u, -0.35 * dt, 0.35 * dt)
             r.u = clamp(r.u, -0.95, 0.95)
+        for k, h in enumerate(self.humans):
+            self.update_human(h, inps[k] if k < len(inps) else {}, order, pos, dt, sdt)
+        for r in self.R:
+            if not r.done and r.d >= self.dist:
+                r.done = True
+                r.ftime = self.clock - (r.d - self.dist) / max(r.v, 0.1)
+                r.end_energy = r.energy
+        for h in self.humans:
+            p = h.r
+            if not p.done:
+                h.place = 1 + sum(1 for r in self.R if r is not p and (r.done or r.d > p.d))
+            elif not h.fin and self.state == "run":
+                h.fin = True
+                h.place = 1 + sum(1 for r in self.R if r.done and r is not p and r.ftime < p.ftime)
+                h.popup = "FINISH!  %s  -  %s" % (fmt_time(p.ftime), ordinal(h.place))
+                h.popup_t = 3.0
+        if self.state == "run" and all(h.fin for h in self.humans):
+            self.state = "post"
+            self.post = 3.0
+        if self.state == "post":
+            self.post -= dt
+
+    def update_human(self, h, inp, order, pos, dt, sdt):
+        """One human's effort, steering, drafting, energy and splits for this frame."""
+        c, p = self.c, h.r
         # ---------------- player
         up, dn = inp.get("up", 0), inp.get("down", 0)
-        self.effort = clamp(self.effort + (up - dn) * 0.10 * dt, 0.80, 1.06)
+        h.effort = clamp(h.effort + (up - dn) * 0.10 * dt, 0.80, 1.06)
         half_p = c.half_at(p.d)
         lock = self.ev == "400" or (self.ev == "800" and p.d < 100)
         if not lock:
             lat = p.u * half_p + (inp.get("right", 0) - inp.get("left", 0)) * 3.2 * dt
             p.u = clamp(lat / half_p, -0.96, 0.96)
         lat = p.u * half_p
-        eff = self.effort
-        self.kicking = bool(inp.get("kick")) and p.energy > 0.5 and not p.done
-        if self.kicking:
-            eff = self.kick_mult
-        self.bonk = p.energy <= 0.5 and not p.done
-        if self.bonk:
+        eff = h.effort
+        h.kicking = bool(inp.get("kick")) and p.energy > 0.5 and not p.done
+        if h.kicking:
+            eff = h.kick_mult
+        h.bonk = p.energy <= 0.5 and not p.done
+        if h.bonk:
             eff = min(eff, 0.86)
         if p.done:
             eff = 0.6
         g = c.grade_at(p.d)
         terr = c.terr_at(p.d)
         hw = self.wind_at(p.d)
-        self.headwind = hw
+        h.headwind = hw
         ws, wl = wind_parts(hw)
-        v = p.vb * eff * hill_mult(g, self.p_hills) * TERRAIN_MULT[terr] * ws
+        v = p.vb * eff * hill_mult(g, h.p_hills) * TERRAIN_MULT[terr] * ws
         # drafting / boxing (look at the few runners just ahead)
         k = pos[id(p)]
-        self.boxed = False
+        h.boxed = False
         limit = None
         best = 0.0
         pack = 0
@@ -1898,7 +1965,7 @@ class Race:
                 break
             dx = abs(o.u * c.half_at(o.d) - lat)
             if gap < 0.6 and dx < 0.5 and not p.done:
-                self.boxed = True
+                h.boxed = True
                 lim = o.d - 0.45
                 limit = lim if limit is None else min(limit, lim)
             if dx < 1.5 and gap < 6:
@@ -1909,12 +1976,12 @@ class Race:
         save = 0.07 * best * (v / 5.5) ** 2 * (1.0 + max(0.0, hw) * 0.12)
         if best > 0:
             save += min(0.02, max(0, pack - 1) * 0.005)
-        self.draft = clamp(save, 0.0, 0.15)
-        env = hill_load(g, self.p_hills) * TERRAIN_DRAIN[terr] * wl
+        h.draft = clamp(save, 0.0, 0.15)
+        env = hill_load(g, h.p_hills) * TERRAIN_DRAIN[terr] * wl
         if not p.done:
-            p.energy -= self.drain_base * drain_mult(eff, env, self.draft) * self.p_endu * sdt
+            p.energy -= h.drain_base * drain_mult(eff, env, h.draft) * h.p_endu * sdt
         else:
-            p.energy += self.drain_base * sdt
+            p.energy += h.drain_base * sdt
         p.energy = clamp(p.energy, 0.0, 100.0)
         newd = p.d + v * sdt * self.tangent(p.d, lat, lock)
         if limit is not None and newd > limit:
@@ -1923,31 +1990,16 @@ class Race:
         p.d = newd
         # ---------------- splits & finish
         if self.track:
-            k = self.next_mark - 1
+            k = h.next_mark - 1
             if not p.done and k < len(self.marks) and p.d >= self.marks[k][0]:
-                self.popup = "%s   %s" % (self.marks[k][1], fmt_time(self.clock)) + self.gap_text(self.marks[k][0])
-                self.popup_t = 2.5
-                self.next_mark += 1
-        elif not p.done and p.d >= self.next_mark * MILE and self.next_mark * MILE < self.dist - 1:
-            self.popup = "MILE %d   %s" % (self.next_mark, fmt_time(self.clock)) + \
-                self.gap_text(self.next_mark * MILE)
-            self.popup_t = 2.5
-            self.next_mark += 1
-        for r in self.R:
-            if not r.done and r.d >= self.dist:
-                r.done = True
-                r.ftime = self.clock - (r.d - self.dist) / max(r.v, 0.1)
-                r.end_energy = r.energy
-        if not p.done:
-            self.place = 1 + sum(1 for r in self.R if r is not p and (r.done or r.d > p.d))
-        elif self.state == "run":
-            self.state = "post"
-            self.post = 3.0
-            self.place = 1 + sum(1 for r in self.R if r.done and r is not p and r.ftime < p.ftime)
-            self.popup = "FINISH!  %s  -  %s" % (fmt_time(p.ftime), ordinal(self.place))
-            self.popup_t = 3.0
-        if self.state == "post":
-            self.post -= dt
+                h.popup = "%s   %s" % (self.marks[k][1], fmt_time(self.clock)) + self.gap_text(self.marks[k][0])
+                h.popup_t = 2.5
+                h.next_mark += 1
+        elif not p.done and p.d >= h.next_mark * MILE and h.next_mark * MILE < self.dist - 1:
+            h.popup = "MILE %d   %s" % (h.next_mark, fmt_time(self.clock)) + \
+                self.gap_text(h.next_mark * MILE)
+            h.popup_t = 2.5
+            h.next_mark += 1
 
     def finish_sim(self, include_player=False):
         dt = 0.25 if self.track else 0.5
@@ -2003,6 +2055,446 @@ class Race:
         """How much of the energy you started with you spent (0-100), for training credit."""
         end = getattr(self.p, "end_energy", self.p.energy)
         return clamp(self.energy0 - end, 0.0, 100.0)
+
+
+HUMAN_FIELDS = ("stats", "drain_base", "kick_mult", "p_hills", "p_endu", "energy0", "plan_effort", "kick_zone",
+                "effort", "kicking", "boxed", "bonk", "draft", "headwind", "popup", "popup_t", "next_mark",
+                "place", "parallax")
+
+
+def _human_field(name):
+    return property(lambda self: getattr(self.humans[self.focus], name),
+                    lambda self, v: setattr(self.humans[self.focus], name, v))
+
+
+for _f in HUMAN_FIELDS:
+    setattr(Race, _f, _human_field(_f))
+Race.p = property(lambda self: self.humans[self.focus].r)
+del _f
+
+
+# =====================================================================
+#            MODES: Quick Race, Daily Challenge, Two Players
+# =====================================================================
+# name, boys 5K (s), girls 5K (s), endurance = kick = hills = speed
+MODE_LEVELS = (("Freshman", 1140, 1350, 40), ("JV", 1065, 1260, 45), ("Varsity", 1005, 1185, 50),
+               ("State champ", 915, 1065, 60), ("D1 college", 870, 1005, 70), ("Olympian", 795, 900, 85))
+PLAYER_COLS = (((200, 30, 40), (255, 255, 255)), ((30, 80, 200), (255, 255, 255)))   # P1 red, P2 blue
+PERSON_STATS = ("endurance", "kick", "hills", "speed")
+
+
+def level_runner(i, gender, name="You"):
+    """A made-up runner of one of the six levels (a "person" dict)."""
+    lv, tm, tf, st = MODE_LEVELS[i]
+    p = dict(name=name, gender=gender, rating=rating_from_t5k(tm if gender == "M" else tf, gender),
+             prim=PLAYER_COLS[0][0], sec=PLAYER_COLS[0][1], level=lv)
+    p.update((k, st) for k in PERSON_STATS)
+    return p
+
+
+def career_runner(path=None):
+    """Your career runner, read from the career save and never written back. None without a usable save."""
+    try:
+        with open(path or SAVE_PATH) as f:
+            c = json.load(f)["career"]
+        name, g, rating = str(c["name"]), c["gender"], float(c["rating"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if g not in ("M", "F"):
+        return None
+    p = dict(name=name, gender=g, rating=rating, level="career")
+    for k in PERSON_STATS:
+        v = c.get(k, 50)
+        p[k] = v if isinstance(v, (int, float)) else 50
+    try:
+        col = c.get("college") or {}
+        if c.get("phase") != "HS" and col.get("name") in COLLEGE:
+            cc = COLLEGE[col["name"]]
+            p["prim"], p["sec"] = tuple(cc["prim"]), tuple(cc["sec"])
+        else:
+            p["prim"], p["sec"] = school_colors(c["state"], c["school"])
+    except (KeyError, TypeError, AttributeError):
+        p["prim"], p["sec"] = (120, 120, 120), (255, 255, 255)
+    return p
+
+
+def default_extras():
+    return {"quick": {}, "two": {}, "daily": {}}
+
+
+def load_extras():
+    """The small second save: last setups and daily results. Anything unreadable starts fresh."""
+    try:
+        with open(EXTRAS_PATH) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = None
+    if not isinstance(d, dict):
+        d = {}
+    for k in ("quick", "two", "daily"):
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
+    return d
+
+
+def save_extras(d):
+    try:
+        with open(EXTRAS_PATH, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def today_str():
+    """The player's local calendar date (the browser build swaps in the browser's own date)."""
+    return datetime.date.today().isoformat()
+
+
+def race_rating(person, ev):
+    if not ev:
+        return person["rating"]
+    return ev_rating(person["rating"], (person.get("speed", 50) - 50) / 8.0, ev)
+
+
+def person_stats(person):
+    return dict(endurance=person.get("endurance", 50), kick=person.get("kick", 50),
+                hills=person.get("hills", 50), form=1.0, energy0=100.0)
+
+
+def mode_field(n, centre, gender, ev, rng, spread=10.0):
+    """n computer runners made on the spot: real school colours, made-up names, ratings around centre."""
+    states = sorted(SCHOOLS)
+    used, R = set(), []
+    while len(R) < n:
+        nm = rand_name(gender, rng)
+        if nm in used:
+            nm = "%s %d" % (nm, len(R))       # the name lists are long; this is only a fallback
+            if nm in used:
+                continue
+        used.add(nm)
+        a = rng.choice(states)
+        sch = rng.choice(SCHOOLS[a])
+        r = centre + rng.uniform(-spread, spread)
+        if ev:
+            r += EV_COEF[ev] * rng.uniform(-2.0, 2.0)
+        R.append(Runner(nm, tkey(a, sch), school_colors(a, sch), r, state=a, female=gender == "F", rng=rng))
+    return R
+
+
+def make_mode_race(spec, rng):
+    """A race outside the career, from a spec: name, cdef, dist, ev, wx, gender, people (1 or 2),
+    cpu, offset, and optionally field = [(name, team, prim, sec, rating), ...]."""
+    ev, g, wx = spec.get("ev"), spec["gender"], spec["wx"]
+    course = Course(spec["cdef"], spec["dist"], wx)
+    people = spec["people"]
+    humans = []
+    for k, pp in enumerate(people):
+        r = Runner(pp["name"], "P%d" % (k + 1), (pp["prim"], pp["sec"]), race_rating(pp, ev), player=True,
+                   female=g == "F", rng=rng)
+        r.tag = ("P%d" % (k + 1)) if len(people) > 1 else None
+        humans.append((r, person_stats(pp)))
+    if spec.get("field") is not None:
+        R = [Runner(nm, team, (tuple(pr), tuple(se)), rating, state=tstate(team), female=g == "F", rng=rng)
+             for nm, team, pr, se, rating in spec["field"]]
+    else:
+        centre = sum(race_rating(pp, ev) for pp in people) / len(people) + spec.get("offset", 0.0)
+        R = mode_field(spec.get("cpu", 0), centre, g, ev, rng)
+    R += [r for r, _ in humans]
+    return Race(dict(name=spec["name"], kind="mode"), course, R, humans[0][0], g, humans[0][1], wx, ev,
+                more=humans[1:])
+
+
+def even_pace_time(cdef, dist, ev, wx, person, gender):
+    """Finish time of this person running alone at the course's even pace, no input: the daily bronze."""
+    state = random.getstate()
+    try:
+        course = Course(cdef, dist, wx)
+        p = Runner(person["name"], "P1", (person["prim"], person["sec"]), race_rating(person, ev), player=True,
+                   female=gender == "F", rng=random.Random(0))
+        race = Race(dict(name="pace", kind="mode"), course, [p], p, gender, person_stats(person), wx, ev)
+        race.state = "run"
+        guard = 0
+        while not p.done and guard < 200000:
+            race.update(1 / 30.0, {})
+            guard += 1
+        return p.ftime
+    finally:
+        random.setstate(state)
+
+
+# ---------------------------------------------------------------- daily challenge
+DAILY_LEVEL = 2                 # everyone races the same Varsity runner
+DAILY_BRONZE_SLACK = 0.003      # bronze: the solo even-pace time plus this, for starting rows back in a crowd
+DAILY_SILVER = 0.010            # silver / gold: this much faster than bronze (balanced over 40 dailies)
+DAILY_GOLD = 0.020
+DAILY_WX = (("sunny", 20), ("cloudy", 16), ("overcast", 12), ("windy", 12), ("hot", 10), ("rain", 12),
+            ("fog", 6), ("storm", 6), ("snow", 6))
+TRACK_VENUES = (("stadium", "Outdoor stadium"), ("hayward", "Big stadium"), ("arena", "Indoor arena"))
+XC_DISTS = (3000, 4000, 5000, 6000, 8000, 10000)
+OUT_EVENTS = ("400", "800", "1500", "1600", "1609", "3000", "3200", "5000", "10000")
+IN_EVENTS = ("400", "800", "1609", "3000", "5000")
+MODE_WX = ("sunny", "hot", "cloudy", "overcast", "windy", "rain", "storm", "snow", "fog")
+
+
+def venue_cdef(bg):
+    """The made-up track venues of Quick Race, Daily Challenge and Two Players."""
+    name = dict(TRACK_VENUES)[bg]
+    d = dict(venue=name[0].upper() + name[1:], city="Kansas City, MO", track=True, bg=bg)
+    if bg == "arena":
+        d["indoor"] = True
+    return d
+
+
+def mode_weather(kind, month, abbr, rng):
+    """Weather of a chosen kind that feels like its name: hot days in a summer month, snow in late fall."""
+    return make_weather({"hot": 8, "snow": 11}.get(kind, month), abbr, rng, force=kind)
+
+
+def course_state(cdef):
+    """Two-letter state from a course's city ("Portland, OR" -> "OR"), for its weather."""
+    city = cdef.get("city", "")
+    return city[-2:] if len(city) > 2 and city[-4:-2] == ", " else "MO"
+
+
+def daily_setup(date, gender):
+    """Today's challenge: the same for everyone on this date, on every computer and browser."""
+    rng = random.Random(stable_hash("daily|" + date))
+    key = None
+    if rng.random() < 0.75:
+        key = rng.choice(sorted(COURSES))
+        cdef, ev = COURSES[key], None
+        dist = rng.choice((4000, 5000, 5000, 6000, 8000))
+    else:
+        bg = rng.choice(TRACK_VENUES)[0]
+        cdef = venue_cdef(bg)
+        ev = rng.choice(IN_EVENTS if bg == "arena" else OUT_EVENTS)
+        dist = int(ev)
+    if cdef.get("indoor"):
+        wx = indoor_weather()
+    else:
+        x = rng.uniform(0, sum(w for _, w in DAILY_WX))
+        kind = DAILY_WX[-1][0]
+        for k, w in DAILY_WX:
+            x -= w
+            if x <= 0:
+                kind = k
+                break
+        wx = mode_weather(kind, int(date[5:7]), course_state(cdef), rng)
+    me = level_runner(DAILY_LEVEL, gender)
+    frng = random.Random(stable_hash("daily|%s|%s" % (date, gender)))
+    field = [(r.name, r.team, r.prim, r.sec, round(r.rating, 3))
+             for r in mode_field(11 if ev else 29, race_rating(me, ev), gender, ev, frng)]
+    bronze = round(even_pace_time(cdef, dist, ev, wx, me, gender) * (1 + DAILY_BRONZE_SLACK), 1)
+    targets = (bronze, round(bronze * (1 - DAILY_SILVER), 1), round(bronze * (1 - DAILY_GOLD), 1))
+    return dict(date=date, gender=gender, course=key, cdef=cdef, dist=dist, ev=ev, wx=wx, field=field,
+                targets=targets)
+
+
+MEDALS = ("gold", "silver", "bronze")
+
+
+def medal_for(t, targets):
+    """Medal for a time against (bronze, silver, gold), judged on the time as shown (0.1 s)."""
+    rt = round(t, 1)
+    for name, k in (("gold", 2), ("silver", 1), ("bronze", 0)):
+        if rt <= targets[k] + 1e-9:
+            return name
+    return None
+
+
+def record_daily(extras, date, gender, t, targets):
+    """Keep today's best for this division. Returns (medal of this try, new best?)."""
+    d = extras.setdefault("daily", {})
+    key = "%s|%s" % (date, gender)
+    old = d.get(key)
+    best = old.get("best") if isinstance(old, dict) else None
+    new = not isinstance(best, (int, float)) or t < best
+    if new:
+        d[key] = {"best": t, "medal": medal_for(t, targets)}
+    return medal_for(t, targets), new
+
+
+def _iso_date(s):
+    try:
+        return datetime.date.fromisoformat(str(s))
+    except ValueError:
+        return None
+
+
+def daily_streak(extras, today):
+    """Days in a row with a finish, ending today (or yesterday, if today is not raced yet)."""
+    now = _iso_date(today)
+    if now is None:
+        return 0
+    played = set()
+    for k, v in (extras.get("daily") or {}).items():
+        d = _iso_date(str(k).split("|")[0])
+        if d is not None and d <= now and isinstance(v, dict) and "best" in v:
+            played.add(d)
+    day = now if now in played else now - datetime.timedelta(days=1)
+    n = 0
+    while day in played:
+        n += 1
+        day -= datetime.timedelta(days=1)
+    return n
+
+
+def daily_last7(extras, today, gender):
+    """[(date, best or None, medal or None)] for the last 7 days, oldest first."""
+    now = _iso_date(today) or datetime.date.today()
+    out = []
+    for back in range(6, -1, -1):
+        iso = (now - datetime.timedelta(days=back)).isoformat()
+        e = (extras.get("daily") or {}).get("%s|%s" % (iso, gender))
+        out.append((iso, e.get("best"), e.get("medal")) if isinstance(e, dict) else (iso, None, None))
+    return out
+
+
+# ---------------------------------------------------------------- Quick Race / Two Players setups
+def course_options():
+    xs = sorted(COURSES, key=lambda k: COURSES[k]["venue"])
+    return [("xc:" + k, COURSES[k]["venue"]) for k in xs] + [("track:" + bg, nm) for bg, nm in TRACK_VENUES]
+
+
+def setup_cdef(course):
+    kind, key = course.split(":", 1)
+    return COURSES[key] if kind == "xc" else venue_cdef(key)
+
+
+QUICK_DEFAULT = dict(course=course_options()[0][0], dist=5000, wx="random", level=2, gender="M", size=25, field=1)
+TWO_DEFAULT = dict(course=course_options()[0][0], dist=5000, wx="random", gender="M", p1=2, p2=2, cpu=8)
+SETUP_DEFAULT = {"quick": QUICK_DEFAULT, "two": TWO_DEFAULT}
+RUNNER_KEYS = {"quick": ("level",), "two": ("p1", "p2")}
+
+
+def setup_rows(kind, s, career):
+    """[(key, label, [(value, text), ...])] for the Quick Race or Two Players setup screen."""
+    xc = s["course"].startswith("xc:")
+    arena = s["course"] == "track:arena"
+    if xc:
+        dists = [(d, "%dK" % (d // 1000)) for d in XC_DISTS]
+    else:
+        dists = [(e, ev_label(e)) for e in (IN_EVENTS if arena else OUT_EVENTS)]
+    wxs = [("indoor", "Indoor")] if arena else [("random", "Random")] + [(k, WEATHER_LABEL[k]) for k in MODE_WX]
+    runners = [(i, MODE_LEVELS[i][0]) for i in range(len(MODE_LEVELS))]
+    if career is not None:
+        runners.append(("career", "My career runner: %s" % career["name"]))
+    if career is not None and any(s.get(k) == "career" for k in RUNNER_KEYS[kind]):
+        divs = [(career["gender"], ("Boys" if career["gender"] == "M" else "Girls") + " (your career)")]
+    else:
+        divs = [("M", "Boys"), ("F", "Girls")]
+    rows = [("course", "Course", course_options()), ("dist", "Distance" if xc else "Event", dists),
+            ("wx", "Weather", wxs)]
+    if kind == "quick":
+        rows += [("level", "Runner", runners), ("gender", "Division", divs),
+                 ("size", "Field size", [(n, str(n)) for n in ((10, 25, 50, 70) if xc else (8, 12))]),
+                 ("field", "Field", [(0, "Easier"), (1, "Even"), (2, "Tougher")])]
+    else:
+        rows += [("gender", "Division", divs), ("p1", "Player 1", runners), ("p2", "Player 2", runners),
+                 ("cpu", "Computer runners", [(0, "None"), (8, "8"), (20, "20")])]
+    return rows
+
+
+def _metres(v, default=5000):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def fix_setup(kind, s, career):
+    """Every value snapped to something the setup screen offers (old or hand-edited setups included)."""
+    base = SETUP_DEFAULT[kind]
+    s = dict(base, **{k: v for k, v in (s or {}).items() if k in base})
+    if s["course"] not in [v for v, _ in course_options()]:
+        s["course"] = base["course"]
+    for k in RUNNER_KEYS[kind]:
+        if s[k] == "career" and career is None:
+            s[k] = 2
+        elif s[k] != "career" and s[k] not in range(len(MODE_LEVELS)):
+            s[k] = 2
+    if career is not None and any(s[k] == "career" for k in RUNNER_KEYS[kind]):
+        s["gender"] = career["gender"]
+    elif s["gender"] not in ("M", "F"):
+        s["gender"] = "M"
+    rows = dict((k, [v for v, _ in o]) for k, _, o in setup_rows(kind, s, career))
+    if s["dist"] not in rows["dist"]:
+        want = _metres(s["dist"])
+        s["dist"] = min(rows["dist"], key=lambda v: (abs(_metres(v) - want), _metres(v)))
+    if s["wx"] not in rows["wx"]:
+        s["wx"] = rows["wx"][0]
+    for k in ("size", "field", "cpu"):
+        if k in rows and s[k] not in rows[k]:
+            want = s[k] if isinstance(s[k], (int, float)) else base[k]
+            s[k] = min(rows[k], key=lambda v: (abs(v - want), v))
+    return s
+
+
+def setup_spec(kind, s, career, rng):
+    """The make_mode_race spec for a Quick Race or Two Players setup (weather and field drawn fresh)."""
+    cdef = setup_cdef(s["course"])
+    xc = s["course"].startswith("xc:")
+    ev = None if xc else s["dist"]
+    month = 10 if xc else 5
+    if cdef.get("indoor"):
+        wx = indoor_weather()
+    elif s["wx"] == "random":
+        wx = make_weather(month, course_state(cdef), rng)
+    else:
+        wx = mode_weather(s["wx"], month, course_state(cdef), rng)
+
+    def person(v, name, cols):
+        if v == "career" and career is not None:
+            return dict(career)
+        p = level_runner(v, s["gender"], name)
+        p["prim"], p["sec"] = cols
+        return p
+    if kind == "quick":
+        people = [person(s["level"], "You", PLAYER_COLS[0])]
+        cpu, offset, name = s["size"] - 1, (-8.0, 0.0, 8.0)[s["field"]], "Quick Race"
+    else:
+        people = [person(s["p1"], "Player 1", PLAYER_COLS[0]), person(s["p2"], "Player 2", PLAYER_COLS[1])]
+        cpu, offset, name = s["cpu"], 0.0, "Two Players"
+    return dict(name=name, cdef=cdef, dist=_metres(s["dist"]), ev=ev, wx=wx, gender=s["gender"], people=people,
+                cpu=cpu, offset=offset)
+
+
+def solo_input(pr):
+    """One runner's keys: arrows or W/A/S/D, Space to kick."""
+    return dict(left=1 if (pr[pygame.K_LEFT] or pr[pygame.K_a]) else 0,
+                right=1 if (pr[pygame.K_RIGHT] or pr[pygame.K_d]) else 0,
+                up=1 if (pr[pygame.K_UP] or pr[pygame.K_w]) else 0,
+                down=1 if (pr[pygame.K_DOWN] or pr[pygame.K_s]) else 0,
+                kick=pr[pygame.K_SPACE])
+
+
+TAG_COLS = {"P1": (255, 110, 110), "P2": (130, 170, 255)}
+PVP_HELP = {"P1": ("W/S effort  A/D move", "LEFT SHIFT kick"), "P2": ("ARROWS effort + move", "SPACE kick")}
+
+
+def pvp_inputs(pr):
+    """Two players, one keyboard: P1 W/A/S/D + Left Shift, P2 arrows + Space. Nothing else counts."""
+    one = dict(up=1 if pr[pygame.K_w] else 0, down=1 if pr[pygame.K_s] else 0,
+               left=1 if pr[pygame.K_a] else 0, right=1 if pr[pygame.K_d] else 0,
+               kick=1 if pr[pygame.K_LSHIFT] else 0)
+    two = dict(up=1 if pr[pygame.K_UP] else 0, down=1 if pr[pygame.K_DOWN] else 0,
+               left=1 if pr[pygame.K_LEFT] else 0, right=1 if pr[pygame.K_RIGHT] else 0,
+               kick=1 if pr[pygame.K_SPACE] else 0)
+    return one, two
+
+
+def pvp_gap_text(me, other, tag):
+    """Where the other player is: metres while both race, seconds once both have finished."""
+    if me.done and other.done:
+        return "%s %+.1fs" % (tag, other.ftime - me.ftime)
+    if me.done:
+        return "%s still racing" % tag
+    if other.done:
+        return "%s finished" % tag
+    gap = other.d - me.d
+    if abs(gap) < 0.5:
+        return "%s level" % tag
+    return "%s %dm %s" % (tag, round(abs(gap)), "ahead" if gap > 0 else "back")
 
 
 def team_scores(order):
@@ -3582,7 +4074,7 @@ class Render:
             return ((120, 150, 70), (110, 140, 64))
         return ((76, 150, 62), (68, 138, 56))
 
-    def draw_race(self, S, race):
+    def draw_race(self, S, race, hud=True, arm_spread=78):
         c, p = race.c, race.p
         W, H = LOW_W, LOW_H
         wk = race.wx["kind"]
@@ -3725,9 +4217,12 @@ class Render:
                     top = sy - 1.75 * sc
                     if r.rv and 1.75 * sc >= 12 and top < clip and top > 10:
                         self.txt(S, r.name.split()[-1].upper(), (sx, top - 10), self.f8, RIVAL_COL, center=True)
+                    if r.tag and top < clip:          # the other player in a two-player race
+                        self.txt(S, r.tag, (sx, max(14, top - 10)), self.f8, TAG_COLS[r.tag], center=True)
         self.draw_precip(S, race)
-        self.draw_arms(S, stride if moving else 0.0, p)
-        self.draw_hud(S, race)
+        self.draw_arms(S, stride if moving else 0.0, p, arm_spread)
+        if hud:
+            self.draw_hud(S, race)
 
     def draw_ghost(self, S, race, sx, sy, sc, clip, frame):
         """The record you're chasing: your own runner, see-through and pale blue, with its name above."""
@@ -3950,13 +4445,13 @@ class Render:
                 self.blit_caps(S, dig, X, cy + ch / 2, ch - 2, cw * 0.9)
         S.set_clip(None)
 
-    def draw_arms(self, S, stride, p):
+    def draw_arms(self, S, stride, p, spread=78):
         W, H = LOW_W, LOW_H
         skin = SKINS[p.skin]
         sw = math.sin(stride)
         for side in (-1, 1):
             a = sw * side
-            hx = W / 2 + side * (78 - a * 6)
+            hx = W / 2 + side * (spread - a * 6)
             hy = H - 26 - a * 14
             im = self.img(("arm", p.skin, p.sec, side), lambda: make_arm_img(skin, p.sec, side))
             ax, ay = int(hx) - ARM_W // 2, int(hy) - 9
@@ -4441,6 +4936,7 @@ class Game(Render):
         pygame.display.set_caption("Chasing Legacy - Cross Country & Track")
         self.low = pygame.Surface((LOW_W, LOW_H))
         self.ui = pygame.Surface((UI_W, UI_H))
+        self.split = pygame.Surface((LOW_W, LOW_H))     # two players: each half is the middle of one view
         self.clk = pygame.time.Clock()
         self.f8 = PixelFont(GLYPHS_SMALL, 1, False, 10, 7)
         self.f10 = PixelFont(GLYPHS_REG, 1, False, 12, 9)
@@ -4469,6 +4965,8 @@ class Game(Render):
         self.portal_offers = None
         self.signings = None
         self.meet_events, self.meet_results, self.ev_i, self.cel_i = [], [], 0, 0
+        self.mode, self.ms, self.mres, self.mspec, self.mcareer, self.mpreview = None, None, None, None, None, None
+        self.dcache, self.dday, self.dlast = {}, None, (None, False)
         self.vignette = self.make_vignette()
         load_color_csv()
 
@@ -4804,14 +5302,15 @@ class Game(Render):
     def st_title(self, dt, events):
         keys = self.keys_down(events)
         has_save = os.path.exists(SAVE_PATH)
-        opts = ["New Career", "Continue Career" if has_save else "(no saved career)", "How to Play", "Quit"]
+        opts = ["New Career", "Continue Career" if has_save else "(no saved career)", "Quick Race",
+                "Daily Challenge", "Two Players", "How to Play", "Quit"]
         S = self.ui
         self.draw_title_scene(S, self.t)
         self.txt(S, "CHASING LEGACY", (UI_W // 2, 20), self.f36, (255, 230, 80), center=True)
         self.txt(S, "4 years of HS cross country & track  >  NCAA D1", (UI_W // 2, 66), self.f16, center=True)
         for i, o in enumerate(opts):
             col = (255, 220, 0) if i == self.sel else (240, 240, 240)
-            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, 110 + i * 26), self.f16, col)
+            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, 92 + i * 18), self.f16, col)
         self.present(S)
         if self.menu_nav(keys, len(opts)):
             if self.sel == 0:
@@ -4822,8 +5321,14 @@ class Game(Render):
                 self.portal_offers = None
                 self.goto(self.C.get("resume", "hub"))
             elif self.sel == 2:
-                self.goto("help")
+                self.open_mode_setup("quick")
             elif self.sel == 3:
+                self.open_daily()
+            elif self.sel == 4:
+                self.open_mode_setup("two")
+            elif self.sel == 5:
+                self.goto("help")
+            elif self.sel == 6:
                 pygame.quit()
                 sys.exit()
 
@@ -4842,22 +5347,446 @@ class Game(Render):
             "TRAINING & FATIGUE",
             "- Hard blocks build fitness and stats but add fatigue; races add some too. Recovery clears it.",
             "- High fatigue = slower races, smaller gains, and a real injury risk (missed meets).",
-            "- Stats gain less as they climb. A recovery week right before a championship = taper (+2%).",
-            "- Races build fitness by how hard you ran and how you did vs your level.",
+            "- Races build fitness too. Stats gain less as they climb. Recovery week before a championship = taper (+2%).",
             "SEASONS",
             "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year.",
             "- R rankings, N ESPN NEWS (every week's rankings), O offers. Q in a race preview = quick-sim.",
+            "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
+            "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
+            "- Daily Challenge: the same race for everyone each day. Beat the bronze, silver and gold times; keep a streak.",
+            "- Two Players: P1 W/A/S/D + Left Shift (kick), P2 arrows + Space (kick). Some laptop keyboards miss",
+            "  keys when many are held. On Windows, tapping Shift 5 times opens Sticky Keys, so hold the kick.",
         ]
         y = self.title_bar(S, "HOW TO PLAY", self.f12) + 3
         for l in lines:
             head = l.isupper()
             if head and y > 40:
-                y += 4
+                y += 3
             self.txt(S, l, (18, y), self.f12 if head else self.f10, (255, 220, 0) if head else (240, 240, 240))
-            y += 18 if head else 16
+            y += 16 if head else 14
         self.txt(S, "any key - back", (UI_W - 20, UI_H - 24), self.f12, right=True)
         self.present(S)
         if self.keys_down(events):
+            self.goto("title")
+
+    # ============================================================ MODES (Quick Race, Daily, Two Players)
+    def open_mode_setup(self, kind):
+        """Quick Race or Two Players setup, as you left it last time. Nothing here touches the career."""
+        self.mode = kind
+        self.mcareer = career_runner()
+        self.ms = fix_setup(kind, load_extras().get(kind), self.mcareer)
+        self.mpreview = None
+        self.paused = False
+        self.goto("qsetup" if kind == "quick" else "tsetup")
+
+    def open_daily(self):
+        self.mode = "daily"
+        self.paused = False
+        self.goto("daily")
+
+    def daily_today(self):
+        """(today's date, division, today's setup), the setup worked out once per date and division."""
+        date = today_str()
+        g = load_extras().get("daily_gender")
+        g = g if g in ("M", "F") else "M"
+        if (date, g) not in self.dcache:
+            self.dcache[(date, g)] = daily_setup(date, g)
+        return date, g, self.dcache[(date, g)]
+
+    def st_daily(self, dt, events):
+        keys = self.keys_down(events)
+        if pygame.K_ESCAPE in keys:
+            self.goto("title")
+            return
+        if any(k in keys for k in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_a, pygame.K_d)):
+            ex = load_extras()
+            ex["daily_gender"] = "F" if ex.get("daily_gender", "M") == "M" else "M"
+            save_extras(ex)
+        date, g, d = self.daily_today()
+        if pygame.K_RETURN in keys or pygame.K_SPACE in keys:
+            self.dday = d
+            self.mspec = dict(name="Daily Challenge", cdef=d["cdef"], dist=d["dist"], ev=d["ev"], wx=dict(d["wx"]),
+                              gender=g, people=[level_runner(DAILY_LEVEL, g)], cpu=0, offset=0.0, field=d["field"])
+            self.start_mode_race()
+            return
+        S = self.ui
+        self.bg_ui(S)
+        y = self.title_bar(S, "DAILY CHALLENGE - %s" % date, self.f16) + 8
+        ex = load_extras()
+        cdef, wx = d["cdef"], d["wx"]
+        self.panel(S, (24, y, 352, 150))
+        self.txt(S, "TODAY'S RACE", (36, y + 8), self.f10, (255, 220, 0))
+        where = cdef["venue"] + ("" if d["ev"] else ", " + cdef["city"])
+        lines = [self.fit(where, self.f12, 330),
+                 (ev_label(d["ev"]) + " on the track") if d["ev"] else "%dK cross country" % (d["dist"] // 1000),
+                 "%s, %dF" % (WEATHER_LABEL[wx["kind"]], wx["temp"]) + ("" if wx["kind"] == "indoor" else
+                                                                        ", wind %d mph" % round(wx["wind"] * 2.237)),
+                 "%d runners" % (len(d["field"]) + 1),
+                 "Runner: %s   <  %s  >" % (MODE_LEVELS[DAILY_LEVEL][0], "Boys" if g == "M" else "Girls")]
+        for k, l in enumerate(lines):
+            self.txt(S, l, (36, y + 26 + k * 22), self.f12, (240, 240, 240))
+        self.panel(S, (388, y, 228, 150))
+        self.txt(S, "TARGETS", (400, y + 8), self.f10, (255, 220, 0))
+        for k, (name, ti) in enumerate((("gold", 2), ("silver", 1), ("bronze", 0))):
+            yy = y + 28 + k * 22
+            S.blit(self.icon(name), (402, yy))
+            self.txt(S, name.title(), (420, yy), self.f12)
+            self.txt(S, fmt_time(d["targets"][ti]), (600, yy), self.f12, right=True)
+        e = ex["daily"].get("%s|%s" % (date, g))
+        if isinstance(e, dict) and isinstance(e.get("best"), (int, float)):
+            best = "Today's best: %s" % fmt_time(e["best"])
+            if e.get("medal"):
+                S.blit(self.icon(e["medal"]), (402, y + 100))
+        else:
+            best = "Today's best: -"
+        self.txt(S, best, (420, y + 100), self.f10, (200, 255, 200))
+        n = daily_streak(ex, date)
+        self.txt(S, "Streak: %d day%s" % (n, "" if n == 1 else "s"), (420, y + 120), self.f10, (255, 200, 120))
+        py = y + 160
+        self.panel(S, (24, py, 592, 96))
+        self.txt(S, "LAST 7 DAYS", (36, py + 8), self.f10, (255, 220, 0))
+        for k, (iso, b, m) in enumerate(daily_last7(ex, date, g)):
+            cx = 70 + k * 80
+            self.txt(S, iso[5:], (cx, py + 30), self.f10, (200, 210, 240), center=True)
+            self.txt(S, fmt_time(b) if b is not None else "-", (cx, py + 50), self.f10, center=True)
+            if m:
+                S.blit(self.icon(m), (cx - 6, py + 68))
+        self.txt(S, "Same race for everyone today. Unlimited tries.", (UI_W // 2, UI_H - 40), self.f10,
+                 (190, 210, 240), center=True)
+        self.txt(S, "LEFT/RIGHT boys/girls   ENTER race   ESC back", (UI_W // 2, UI_H - 22), self.f10,
+                 (200, 200, 200), center=True)
+        self.present(S)
+
+    def st_dresult(self, dt, events):
+        keys = self.keys_down(events)
+        if pygame.K_RETURN in keys or pygame.K_SPACE in keys:
+            self.start_mode_race()
+            return
+        if pygame.K_ESCAPE in keys:
+            self.goto("daily")
+            return
+        S = self.ui
+        self.bg_ui(S)
+        d, (medal, new) = self.dday, self.dlast
+        me, order = self.mres["humans"][0], self.mres["order"]
+        y = self.title_bar(S, "DAILY CHALLENGE - %s" % d["date"], self.f16) + 10
+        self.txt(S, fmt_time(me.ftime), (UI_W // 2, y), self.f36, (255, 230, 80), center=True)
+        y += 46
+        if medal:
+            word = "%s!" % medal.upper()
+            w = self.f24.size(word)[0]
+            S.blit(self.icon(medal), (UI_W // 2 - w // 2 - 18, y + 6))
+            self.txt(S, word, (UI_W // 2, y), self.f24, center=True)
+        else:
+            self.txt(S, "No medal - bronze is %s" % fmt_time(d["targets"][0]), (UI_W // 2, y + 4), self.f16,
+                     (255, 170, 120), center=True)
+        y += 36
+        self.txt(S, "%s of %d" % (ordinal(order.index(me) + 1), len(order)) + ("   NEW BEST TODAY!" if new else ""),
+                 (UI_W // 2, y), self.f12, (200, 255, 200) if new else (230, 230, 230), center=True)
+        self.panel(S, (170, y + 22, 300, 96))
+        for k, (name, ti) in enumerate((("gold", 2), ("silver", 1), ("bronze", 0))):
+            yy = y + 34 + k * 22
+            got = round(me.ftime, 1) <= d["targets"][ti] + 1e-9
+            S.blit(self.icon(name), (184, yy))
+            self.txt(S, name.title(), (204, yy), self.f12, (255, 230, 0) if got else (190, 190, 190))
+            self.txt(S, fmt_time(d["targets"][ti]) + ("  OK" if got else ""), (456, yy), self.f12,
+                     (255, 230, 0) if got else (190, 190, 190), right=True)
+        ex = load_extras()
+        e = ex["daily"].get("%s|%s" % (d["date"], d["gender"])) or {}
+        n = daily_streak(ex, d["date"])
+        self.txt(S, "Today's best %s   -   Streak: %d day%s" % (fmt_time(e.get("best", me.ftime)), n,
+                                                                "" if n == 1 else "s"),
+                 (UI_W // 2, y + 128), self.f12, (255, 200, 120), center=True)
+        self.txt(S, "ENTER try again   ESC back", (UI_W // 2, UI_H - 22), self.f10, (200, 200, 200), center=True)
+        self.present(S)
+
+    def start_mode_race(self):
+        """Race the current setup: a fresh weather draw and field each time."""
+        if self.mode != "daily":
+            self.mspec = setup_spec(self.mode, self.ms, self.mcareer, random.Random())
+        self.race = make_mode_race(self.mspec, random.Random())
+        self.paused = False
+        self.mres = None
+        self.goto("mrace")
+
+    def setup_preview(self):
+        """(course line, even pace line) for the setup screen, worked out once per change."""
+        if self.mpreview is None:
+            s = self.ms
+            cdef = setup_cdef(s["course"])
+            xc = s["course"].startswith("xc:")
+            if cdef.get("indoor"):
+                wx = indoor_weather()
+            elif s["wx"] == "random":
+                wx = dict(kind="sunny", temp=60, wind=1.0, wdir=0.0)
+            else:
+                wx = mode_weather(s["wx"], 10 if xc else 5, course_state(cdef), random.Random(1))
+            spec = setup_spec(self.mode, s, self.mcareer, random.Random(1))
+            lines = []
+            for pp in spec["people"]:
+                t = even_pace_time(cdef, spec["dist"], spec["ev"], wx, pp, s["gender"])
+                lines.append("%s: even pace about %s" % (pp["name"], fmt_time(t)))
+            where = "%s, %s" % (cdef["venue"], cdef["city"]) if xc else cdef["venue"]
+            self.mpreview = (where, "   ".join(lines))
+        return self.mpreview
+
+    def draw_setup(self, S, kind, title):
+        self.bg_ui(S)
+        y = self.title_bar(S, title, self.f16) + 10
+        rows = setup_rows(kind, self.ms, self.mcareer)
+        self.panel(S, (40, y, UI_W - 80, 30 + 24 * len(rows)))
+        for i, (key, label, opts) in enumerate(rows):
+            yy = y + 14 + i * 24
+            on = i == self.sel
+            col = (255, 220, 0) if on else (230, 230, 230)
+            self.txt(S, label, (64, yy), self.f12, col)
+            txt = next((t for v, t in opts if v == self.ms[key]), str(self.ms[key]))
+            if on and len(opts) > 1:
+                txt = "<  %s  >" % txt
+            self.txt(S, self.fit(txt, self.f12, 330), (400, yy), self.f12, col, center=True)
+        where, pace = self.setup_preview()
+        py = y + 40 + 24 * len(rows)
+        self.txt(S, self.fit(where, self.f10, UI_W - 40), (UI_W // 2, py), self.f10, (180, 220, 255), center=True)
+        self.txt(S, self.fit(pace, self.f10, UI_W - 40), (UI_W // 2, py + 16), self.f10, (200, 255, 200), center=True)
+        self.txt(S, "UP/DOWN choose   LEFT/RIGHT change   ENTER race   ESC back", (UI_W // 2, UI_H - 22),
+                 self.f10, (200, 200, 200), center=True)
+
+    def setup_keys(self, keys, kind):
+        """Shared setup-screen keys. Returns True when the race should start."""
+        if pygame.K_ESCAPE in keys:
+            self.goto("title")
+            return False
+        rows = setup_rows(kind, self.ms, self.mcareer)
+        if pygame.K_UP in keys or pygame.K_w in keys:
+            self.sel = (self.sel - 1) % len(rows)
+        if pygame.K_DOWN in keys or pygame.K_s in keys:
+            self.sel = (self.sel + 1) % len(rows)
+        self.sel %= len(rows)
+        step = (1 if (pygame.K_RIGHT in keys or pygame.K_d in keys) else 0) - \
+            (1 if (pygame.K_LEFT in keys or pygame.K_a in keys) else 0)
+        if step:
+            key, _, opts = rows[self.sel]
+            vals = [v for v, _ in opts]
+            i = vals.index(self.ms[key]) if self.ms[key] in vals else 0
+            self.ms = fix_setup(kind, dict(self.ms, **{key: vals[(i + step) % len(vals)]}), self.mcareer)
+            self.mpreview = None
+        if pygame.K_RETURN in keys or pygame.K_SPACE in keys:
+            ex = load_extras()
+            ex[kind] = dict(self.ms)
+            save_extras(ex)
+            return True
+        return False
+
+    def st_qsetup(self, dt, events):
+        keys = self.keys_down(events)
+        go = self.setup_keys(keys, "quick")
+        if self.state != "qsetup":
+            return
+        if go:
+            self.start_mode_race()
+            return
+        self.draw_setup(self.ui, "quick", "QUICK RACE")
+        self.present(self.ui)
+
+    def draw_mode_race(self, race):
+        if len(race.humans) > 1:
+            self.draw_split(race)
+        else:
+            self.draw_race(self.low, race)
+            self.present(self.low)
+
+    def st_mrace(self, dt, events):
+        race = self.race
+        keys = self.keys_down(events)
+        if pygame.K_p in keys or pygame.K_ESCAPE in keys:
+            self.paused = not self.paused
+        if self.paused:
+            if pygame.K_q in keys:
+                self.paused = False
+                back = {"quick": "qsetup", "daily": "daily"}.get(self.mode, "title")
+                self.goto(back)
+                return
+            S = self.low if len(race.humans) == 1 else self.split
+            if len(race.humans) == 1:
+                self.draw_race(S, race)
+            else:
+                self.draw_split(race, show=False)
+            S.blit(self.img(("pause",), lambda: self.make_overlay((0, 0, 0, 150))), (0, 0))
+            self.txt(S, "PAUSED", (LOW_W // 2, 60), self.f16, (255, 220, 0), center=True)
+            self.txt(S, "P resume   Q quit" + (" to title" if self.mode == "two" else ""), (LOW_W // 2, 90),
+                     self.f8, center=True)
+            self.present(S)
+            return
+        pr = pygame.key.get_pressed()
+        if len(race.humans) == 1:
+            inp = solo_input(pr)
+            inp.update(self.inp)
+            race.update(dt, inp)
+        else:
+            race.update(dt, list(pvp_inputs(pr)))
+        c = race.c
+        for h in race.humans:
+            h.parallax += c.curve[c.idx(h.r.d)] * h.r.v * race.ts * dt * 0.9
+        self.draw_mode_race(race)
+        if race.state == "post" and race.post <= 0:
+            self.end_mode_race()
+
+    def draw_split(self, race, show=True):
+        """Two players side by side: each half is the middle 160 columns of that player's own view."""
+        S = self.split
+        try:
+            for k in range(len(race.humans)):
+                race.focus = k
+                self.draw_race(self.low, race, hud=False, arm_spread=58)
+                S.blit(self.low, (160 * k, 0), (80, 0, 160, LOW_H))
+                self.draw_pvp_hud(S, race, k, 160 * k)
+        finally:
+            race.focus = 0
+        S.fill((12, 12, 18), (159, 0, 2, LOW_H))
+        if show:
+            self.present(S)
+
+    def draw_pvp_hud(self, S, race, k, x0):
+        """One player's compact race display inside their 160-px half."""
+        h = race.humans[k]
+        p, other = h.r, race.humans[1 - k].r
+        tag = p.tag or "P%d" % (k + 1)
+        H = LOW_H
+        S.blit(self.img(("pvpbar",), lambda: self.make_overlay_rect(160, 12, (0, 0, 0, 140))), (x0, 0))
+        self.txt(S, tag, (x0 + 3, 2), self.f8, TAG_COLS.get(tag, (255, 255, 255)))
+        self.txt(S, "%s of %d" % (ordinal(h.place), len(race.R)), (x0 + 22, 2), self.f8)
+        self.txt(S, fmt_time(race.clock), (x0 + 157, 2), self.f8, right=True)
+        self.txt(S, pvp_gap_text(p, other, other.tag or "P%d" % (2 - k)), (x0 + 157, 15), self.f8,
+                 TAG_COLS.get(other.tag, (255, 255, 255)), right=True)
+        if race.track:
+            self.txt(S, "LAP %d/%d" % track_lap(race.dist, p.d), (x0 + 3, 15), self.f8)
+        else:
+            self.txt(S, "%.2f mi" % (max(0.0, race.dist - p.d) / MILE), (x0 + 3, 15), self.f8)
+        ef = h.kick_mult if h.kicking else h.effort
+        S.fill((20, 20, 20), (x0 + 4, H - 28, 72, 6))
+        S.fill((90, 160, 255) if not h.kicking else (255, 120, 40),
+               (x0 + 5, H - 27, int(clamp((ef - 0.80) / 0.32, 0, 1) * 70), 4))
+        S.fill((255, 255, 255), (x0 + 5 + int((1.0 - 0.80) / 0.32 * 70), H - 29, 1, 8))
+        self.txt(S, "EFFORT %d%%" % int(ef * 100), (x0 + 4, H - 38), self.f8)
+        S.fill((20, 20, 20), (x0 + 4, H - 16, 72, 7))
+        e = p.energy
+        S.fill((0, 210, 90) if e > 40 else (240, 200, 0) if e > 15 else (240, 50, 40),
+               (x0 + 5, H - 15, int(e * 0.7), 5))
+        self.txt(S, "ENERGY", (x0 + 80, H - 17), self.f8)
+        word = ("KICK!", (255, 150, 60)) if h.kicking else ("GASSED", (255, 60, 60)) if h.bonk else \
+            ("BOXED IN", (255, 90, 90)) if h.boxed else ("DRAFT -%d%%" % int(h.draft * 100), (120, 255, 140)) \
+            if h.draft > 0.01 else None
+        if word:
+            self.txt(S, word[0], (x0 + 118, H - 30), self.f8, word[1], center=True)
+        if h.popup and h.popup_t > 0:
+            self.txt(S, self.fit(h.popup, self.f10, 154), (x0 + 80, 44), self.f10, center=True)
+        if race.state == "countdown":
+            n = race.cd
+            w = "ON YOUR MARKS" if n > 2.4 else "SET" if n > 1.2 else "GO!" if n > 0.4 else "BANG!"
+            self.txt(S, w, (x0 + 80, 62), self.f16 if len(w) > 4 else self.f24, (255, 230, 0), center=True)
+            for j, line in enumerate(PVP_HELP.get(tag, ())):
+                self.txt(S, line, (x0 + 80, 96 + j * 11), self.f8, center=True)
+
+    def st_tsetup(self, dt, events):
+        keys = self.keys_down(events)
+        go = self.setup_keys(keys, "two")
+        if self.state != "tsetup":
+            return
+        if go:
+            self.start_mode_race()
+            return
+        S = self.ui
+        self.draw_setup(S, "two", "TWO PLAYERS")
+        self.txt(S, "Player 1: W/A/S/D + LEFT SHIFT kick", (170, UI_H - 44), self.f10, TAG_COLS["P1"], center=True)
+        self.txt(S, "Player 2: ARROWS + SPACE kick", (470, UI_H - 44), self.f10, TAG_COLS["P2"], center=True)
+        self.present(S)
+
+    def draw_two_results(self, S, race, order, mine):
+        self.title_bar(S, "TWO PLAYERS - RESULTS", self.f16)
+        a, b = mine
+        if round(a.ftime, 2) == round(b.ftime, 2):
+            head, col = "DEAD HEAT", (255, 230, 0)
+        else:
+            win = a if a.ftime < b.ftime else b
+            head, col = "PLAYER %s WINS" % win.tag[1], TAG_COLS[win.tag]
+        self.txt(S, head, (UI_W // 2, 32), self.f24, col, center=True)
+        for k, r in enumerate(mine):
+            x = 60 + k * 270
+            self.panel(S, (x, 64, 250, 70), border=TAG_COLS[r.tag])
+            self.txt(S, "PLAYER %d" % (k + 1), (x + 12, 72), self.f10, TAG_COLS[r.tag])
+            self.txt(S, self.fit(r.name, self.f10, 150), (x + 238, 72), self.f10, (220, 220, 220), right=True)
+            self.txt(S, fmt_time(r.ftime), (x + 12, 92), self.f24)
+            self.txt(S, "%s of %d" % (ordinal(order.index(r) + 1), len(order)), (x + 238, 100), self.f12,
+                     right=True)
+        self.panel(S, (90, 146, UI_W - 180, 112))
+        self.draw_order(S, order, mine, 90, 156, UI_W - 180, 5)
+
+    def end_mode_race(self):
+        race = self.race
+        self.mres = dict(order=race.finish_sim(), humans=[h.r for h in race.humans])
+        if self.mode == "daily":
+            d = self.dday
+            ex = load_extras()
+            self.dlast = record_daily(ex, d["date"], d["gender"], self.mres["humans"][0].ftime, d["targets"])
+            save_extras(ex)
+            self.goto("dresult")
+            return
+        self.goto("mresults")
+
+    def pace_text(self, r, dist, track):
+        if r.ftime <= 0:
+            return ""
+        if track:
+            return "%.1f s / 400m" % (r.ftime * 400.0 / dist)
+        pace = r.ftime / (dist / MILE)
+        return "%d:%02d / mile" % (int(pace // 60), int(pace % 60))
+
+    def draw_order(self, S, order, mine, x, y, w, rows):
+        """A results list: the top `rows`, plus the humans' own rows if they finished lower."""
+        show = list(range(min(rows, len(order))))
+        for r in mine:
+            k = order.index(r)
+            if k not in show:
+                show.append(k)
+        for n, k in enumerate(show):
+            r = order[k]
+            yy = y + n * 15
+            col = (255, 230, 0) if r in mine else (235, 235, 235)
+            self.txt(S, "%3d  %s" % (k + 1, r.name[:20]), (x + 10, yy), self.f10, col)
+            if k < 3:
+                S.blit(self.icon(MEDALS[k]), (x + 6, yy - 1))
+            team = r.tag or ("" if r.player else tname(r.team))
+            self.txt(S, team[:20], (x + 200, yy), self.f8, (180, 200, 230))
+            self.txt(S, fmt_time(r.ftime), (x + w - 10, yy), self.f10, col, right=True)
+
+    def st_mresults(self, dt, events):
+        keys = self.keys_down(events)
+        S = self.ui
+        self.bg_ui(S)
+        race, res = self.race, self.mres
+        order, mine = res["order"], res["humans"]
+        if self.mode == "two":
+            self.draw_two_results(S, race, order, mine)
+        else:
+            me = mine[0]
+            self.title_bar(S, "QUICK RACE - RESULTS", self.f16)
+            dist_txt = ev_label(race.ev) if race.ev else "%dK" % (race.dist // 1000)
+            self.txt(S, "%s of %d   %s   %s" % (ordinal(order.index(me) + 1), len(order), fmt_time(me.ftime),
+                                               self.pace_text(me, race.dist, race.track)),
+                     (UI_W // 2, 34), self.f16, (255, 230, 0), center=True)
+            self.txt(S, self.fit("%s - %s - %s" % (race.c.venue, dist_txt, WEATHER_LABEL[race.wx["kind"]]),
+                                 self.f10, UI_W - 40), (UI_W // 2, 56), self.f10, (190, 210, 240), center=True)
+            self.panel(S, (90, 72, UI_W - 180, 192))
+            self.draw_order(S, order, mine, 90, 82, UI_W - 180, 10)
+        self.txt(S, "ENTER race again   C change setup   ESC title", (UI_W // 2, UI_H - 22), self.f10,
+                 (200, 200, 200), center=True)
+        self.present(S)
+        if pygame.K_RETURN in keys or pygame.K_SPACE in keys:
+            self.start_mode_race()
+        elif pygame.K_c in keys:
+            self.mpreview = None
+            self.goto("qsetup" if self.mode == "quick" else "tsetup")
+        elif pygame.K_ESCAPE in keys:
             self.goto("title")
 
     # ============================================================ CREATE
@@ -6365,12 +7294,7 @@ class Game(Render):
             self.txt(self.low, "P resume   Q sim the rest", (LOW_W // 2, 90), self.f8, center=True)
             self.present(self.low)
             return
-        pr = pygame.key.get_pressed()
-        inp = dict(left=1 if (pr[pygame.K_LEFT] or pr[pygame.K_a]) else 0,
-                   right=1 if (pr[pygame.K_RIGHT] or pr[pygame.K_d]) else 0,
-                   up=1 if (pr[pygame.K_UP] or pr[pygame.K_w]) else 0,
-                   down=1 if (pr[pygame.K_DOWN] or pr[pygame.K_s]) else 0,
-                   kick=pr[pygame.K_SPACE])
+        inp = solo_input(pygame.key.get_pressed())
         inp.update(self.inp)
         race.update(dt, inp)
         c = race.c
