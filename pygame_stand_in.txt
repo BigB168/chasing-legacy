@@ -1,0 +1,367 @@
+"""
+A small browser stand-in for the parts of pygame that XC Career Mode uses.
+
+It runs inside Pyodide (Python in the browser) and draws on HTML canvases through
+the PG helpers in index.html. Only what the game calls is here: Surfaces, draw.*,
+font rendering with pygame's default font, transform.scale, keyboard events and
+a Clock. The game file itself is the same one that runs with real pygame.
+"""
+import time as _time
+from js import PG as _PG
+
+# ------------------------------------------------------------------ constants
+SRCALPHA = 0x00010000
+BLEND_RGBA_MULT = 8
+QUIT, KEYDOWN, KEYUP = 256, 768, 769
+KMOD_NONE, KMOD_LSHIFT, KMOD_RSHIFT, KMOD_SHIFT = 0, 1, 2, 3
+KMOD_CTRL, KMOD_ALT = 192, 768
+
+K_BACKSPACE, K_TAB, K_RETURN, K_ESCAPE, K_SPACE = 8, 9, 13, 27, 32
+K_RIGHT, K_LEFT, K_DOWN, K_UP = 1073741903, 1073741904, 1073741905, 1073741906
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    globals()["K_" + _c] = ord(_c)
+for _c in "0123456789":
+    globals()["K_" + _c] = ord(_c)
+del _c
+
+# JS helpers, looked up once (each call is one hop into JavaScript)
+_make, _main, _free, _fill, _mult = _PG.make, _PG.main, _PG.free, _PG.fill, _PG.mult
+_blit, _scale, _copy, _clip, _alpha = _PG.blit, _PG.scale, _PG.copy, _PG.clip, _PG.alpha
+_rect, _circle, _poly, _line, _ellipse = _PG.rect, _PG.circle, _PG.poly, _PG.line, _PG.ellipse
+_text, _measure, _view = _PG.text, _PG.measure, _PG.view
+_events, _held, _mods = _PG.events, _PG.held, _PG.mods
+
+
+class error(RuntimeError):
+    pass
+
+
+def init():
+    return (6, 0)
+
+
+def quit():
+    pass
+
+
+def _col(c, alpha_ok):
+    r, g, b = int(c[0]), int(c[1]), int(c[2])
+    a = int(c[3]) if alpha_ok and len(c) > 3 else 255
+    return r, g, b, a
+
+
+def _flat(points):
+    out = []
+    for p in points:
+        out.append(float(p[0]))
+        out.append(float(p[1]))
+    return ",".join(map(repr, out))
+
+
+# ------------------------------------------------------------------ Rect
+class Rect:
+    __slots__ = ("x", "y", "w", "h")
+
+    def __init__(self, *a):
+        if len(a) == 1:
+            a = tuple(a[0])
+        if len(a) == 2:
+            a = (a[0][0], a[0][1], a[1][0], a[1][1])
+        self.x, self.y, self.w, self.h = (int(v) for v in a)
+
+    width = property(lambda s: s.w)
+    height = property(lambda s: s.h)
+    left = property(lambda s: s.x)
+    top = property(lambda s: s.y)
+    right = property(lambda s: s.x + s.w)
+    bottom = property(lambda s: s.y + s.h)
+    centerx = property(lambda s: s.x + s.w // 2)
+    centery = property(lambda s: s.y + s.h // 2)
+    center = property(lambda s: (s.x + s.w // 2, s.y + s.h // 2))
+    size = property(lambda s: (s.w, s.h))
+    topleft = property(lambda s: (s.x, s.y))
+
+    def __iter__(self):
+        return iter((self.x, self.y, self.w, self.h))
+
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, i):
+        return (self.x, self.y, self.w, self.h)[i]
+
+    def __repr__(self):
+        return "<rect(%d, %d, %d, %d)>" % (self.x, self.y, self.w, self.h)
+
+
+# ------------------------------------------------------------------ Surface
+class Surface:
+    def __init__(self, size, flags=0, *_ignored, _sid=None):
+        w, h = int(size[0]), int(size[1])
+        self._w, self._h = w, h
+        self._alpha = bool(flags & SRCALPHA)
+        self._owned = _sid is None
+        self._sid = _make(w, h, 1 if self._alpha else 0) if _sid is None else _sid
+
+    def __del__(self):
+        try:
+            if self._owned:
+                _free(self._sid)
+        except Exception:
+            pass
+
+    # size
+    def get_width(self):
+        return self._w
+
+    def get_height(self):
+        return self._h
+
+    def get_size(self):
+        return (self._w, self._h)
+
+    def get_rect(self, **kw):
+        r = Rect(0, 0, self._w, self._h)
+        for k, v in kw.items():
+            if k == "topleft":
+                r.x, r.y = v
+            elif k == "center":
+                r.x, r.y = int(v[0]) - self._w // 2, int(v[1]) - self._h // 2
+        return r
+
+    # pixels
+    def fill(self, color, rect=None, special_flags=0):
+        if special_flags == BLEND_RGBA_MULT:
+            r, g, b, a = _col(color, True)
+            _mult(self._sid, r, g, b, a)
+            return
+        r, g, b, a = _col(color, self._alpha)
+        if rect is None:
+            _fill(self._sid, r, g, b, a, 0, 0, self._w, self._h)
+        else:
+            x, y, w, h = rect
+            _fill(self._sid, r, g, b, a, int(x), int(y), int(w), int(h))
+
+    def blit(self, src, dest, area=None, special_flags=0):
+        x, y = int(dest[0]), int(dest[1])
+        if area is None:
+            _blit(self._sid, src._sid, x, y, 0, 0, src._w, src._h)
+        else:
+            ax, ay, aw, ah = area
+            _blit(self._sid, src._sid, x, y, int(ax), int(ay), int(aw), int(ah))
+
+    def set_clip(self, rect=None):
+        if rect is None:
+            _clip(self._sid, 0, 0, 0, 0, 0)
+        else:
+            x, y, w, h = rect
+            _clip(self._sid, 1, int(x), int(y), int(w), int(h))
+
+    def set_alpha(self, value, flags=0):
+        _alpha(self._sid, 255 if value is None else max(0, min(255, int(value))))
+
+    def copy(self):
+        s = Surface.__new__(Surface)
+        s._w, s._h, s._alpha, s._owned = self._w, self._h, self._alpha, True
+        s._sid = _copy(self._sid)
+        return s
+
+    def subsurface(self, rect):
+        x, y, w, h = (int(v) for v in rect)
+        s = Surface.__new__(Surface)
+        s._w, s._h, s._alpha, s._owned = w, h, self._alpha, True
+        s._parent = self          # keep the parent's pixels alive
+        s._sid = _view(self._sid, x, y, w, h)
+        return s
+
+    def convert(self, *a):
+        return self
+
+    def convert_alpha(self, *a):
+        return self
+
+
+# ------------------------------------------------------------------ draw
+class draw:
+    @staticmethod
+    def rect(surf, color, rect, width=0, *a, **k):
+        r, g, b, al = _col(color, surf._alpha)
+        x, y, w, h = rect
+        _rect(surf._sid, r, g, b, al, int(x), int(y), int(w), int(h), int(width))
+
+    @staticmethod
+    def circle(surf, color, center, radius, width=0, *a, **k):
+        r, g, b, al = _col(color, surf._alpha)
+        _circle(surf._sid, r, g, b, al, float(center[0]), float(center[1]), float(radius), int(width))
+
+    @staticmethod
+    def ellipse(surf, color, rect, width=0):
+        r, g, b, al = _col(color, surf._alpha)
+        x, y, w, h = rect
+        _ellipse(surf._sid, r, g, b, al, float(x), float(y), float(w), float(h), int(width))
+
+    @staticmethod
+    def polygon(surf, color, points, width=0):
+        r, g, b, al = _col(color, surf._alpha)
+        _poly(surf._sid, r, g, b, al, _flat(points), int(width), 1)
+
+    @staticmethod
+    def line(surf, color, start, end, width=1):
+        r, g, b, al = _col(color, surf._alpha)
+        _line(surf._sid, r, g, b, al, _flat((start, end)), max(1, int(width)), 0)
+
+    @staticmethod
+    def lines(surf, color, closed, points, width=1):
+        r, g, b, al = _col(color, surf._alpha)
+        _line(surf._sid, r, g, b, al, _flat(points), max(1, int(width)), 1 if closed else 0)
+
+
+# ------------------------------------------------------------------ transform
+class transform:
+    @staticmethod
+    def scale(src, size, dest=None):
+        w, h = max(0, int(size[0])), max(0, int(size[1]))
+        if dest is None:
+            dest = Surface((w, h), SRCALPHA if src._alpha else 0)
+        _scale(src._sid, dest._sid, w, h)
+        return dest
+
+
+# ------------------------------------------------------------------ font
+# pygame's default font (freesansbold) is drawn at int(size * 0.6875) pixels.
+# Heights and ascents below were measured with real pygame so layouts match.
+_METRICS = {8: (8, 7), 11: (11, 9), 13: (13, 11), 17: (17, 14), 26: (26, 21), 38: (38, 31)}
+_TEXT_CACHE = {}
+_TEXT_CACHE_MAX = 4000
+
+
+class font:
+    @staticmethod
+    def init():
+        pass
+
+    class Font:
+        def __init__(self, name=None, size=20):
+            self._px = max(1, int(size * 0.6875))
+            h, asc = _METRICS.get(self._px, (self._px, int(round(self._px * 0.82))))
+            self._h, self._asc = h, asc
+
+        def get_height(self):
+            return self._h
+
+        def get_linesize(self):
+            return self._h + 1
+
+        def get_ascent(self):
+            return self._asc
+
+        def size(self, text):
+            return (int(_measure(self._px, str(text))), self._h)
+
+        def render(self, text, antialias=False, color=(255, 255, 255), background=None):
+            text = str(text)
+            col = _col(color, True)
+            key = (self._px, text, col)
+            s = _TEXT_CACHE.get(key)
+            if s is not None:
+                return s
+            res = _text(self._px, self._asc, self._h, text, col[0], col[1], col[2])
+            sid, w = int(res[0]), int(res[1])
+            s = Surface.__new__(Surface)
+            s._w, s._h, s._alpha, s._owned, s._sid = w, self._h, True, True, sid
+            if len(_TEXT_CACHE) >= _TEXT_CACHE_MAX:
+                for k in list(_TEXT_CACHE)[:_TEXT_CACHE_MAX // 4]:
+                    del _TEXT_CACHE[k]
+            _TEXT_CACHE[key] = s
+            return s
+
+
+# ------------------------------------------------------------------ display / events / time
+class display:
+    _surf = None
+
+    @staticmethod
+    def set_mode(size, flags=0, *a, **k):
+        w, h = int(size[0]), int(size[1])
+        s = Surface.__new__(Surface)
+        s._w, s._h, s._alpha, s._owned = w, h, False, False
+        s._sid = _main(w, h)
+        display._surf = s
+        return s
+
+    @staticmethod
+    def get_surface():
+        return display._surf
+
+    @staticmethod
+    def set_caption(*a):
+        pass
+
+    @staticmethod
+    def flip():
+        pass
+
+    update = flip
+
+
+class Event:
+    def __init__(self, type, **kw):
+        self.type = type
+        self.key = kw.get("key", 0)
+        self.unicode = kw.get("unicode", "")
+        self.mod = kw.get("mod", 0)
+
+    def __repr__(self):
+        return "<Event(%d key=%d)>" % (self.type, self.key)
+
+
+class event:
+    @staticmethod
+    def get():
+        raw = _events()
+        if not raw:
+            return []
+        out = []
+        for line in str(raw).split("\n"):
+            t, k, m, u = line.split("\t", 3)
+            out.append(Event(int(t), key=int(k), mod=int(m), unicode=u))
+        return out
+
+    @staticmethod
+    def pump():
+        pass
+
+
+class _Pressed:
+    def __getitem__(self, k):
+        return bool(_held(int(k)))
+
+
+class key:
+    @staticmethod
+    def get_pressed():
+        return _Pressed()
+
+    @staticmethod
+    def get_mods():
+        return int(_mods())
+
+
+class time:
+    class Clock:
+        def __init__(self):
+            self._last = _time.perf_counter()
+
+        def tick(self, framerate=0):
+            now = _time.perf_counter()
+            ms = int((now - self._last) * 1000)
+            self._last = now
+            return ms
+
+    @staticmethod
+    def get_ticks():
+        return int(_time.perf_counter() * 1000)
+
+
+class version:
+    ver = "2.6.1 (browser stand-in)"

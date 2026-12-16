@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chasing Legacy</title>
+<meta name="claude:search" content="Chasing Legacy: a pixel-art cross country and track career game that runs in the browser. Race as a high school runner through invitationals, state and Nike Cross Nationals, pick track events, get recruited and run NCAA cross country. Includes weekly rankings and an ESPN NEWS screen with the leaderboard week by week. Keyboard controlled, like a retro sports career mode.">
+<style>
+:root{color-scheme:dark;--ink:#f2f0ea;--dim:#a9b0c8;--gold:#ffc400;--panel:#141a33}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#000}
+body{color:var(--ink);font:16px/1.5 XCSans,"Arial Black",Arial,sans-serif}
+/* the game fills the whole window: the largest 16:9 picture that fits, black bars elsewhere */
+#frame{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#frame.idle{cursor:none}
+#screen{display:block;width:min(100vw,calc(100vh * 16 / 9));height:min(100vh,calc(100vw * 9 / 16));image-rendering:pixelated;outline:none}
+@supports (height:100dvh){#screen{width:min(100vw,calc(100dvh * 16 / 9));height:min(100dvh,calc(100vw * 9 / 16))}}
+.cover{position:absolute;inset:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px;text-align:center;background:radial-gradient(circle at 70% 30%,#ffd27a33 0 12%,transparent 13%),linear-gradient(180deg,#0e1838,#3b1f45 60%,#2c5a2e 60%,#24481f)}
+.cover[hidden]{display:none}
+.cover h2{margin:0;font-size:clamp(30px,6vw,64px);line-height:1.05;color:var(--gold);text-shadow:3px 3px 0 #000}
+.cover p{margin:0;color:var(--ink);max-width:640px;text-shadow:1px 1px 0 #000}
+.cover .hint{color:var(--dim);font-size:14px}
+.bar{width:min(420px,80%);height:14px;border:2px solid var(--gold);background:#0008}
+.bar i{display:block;height:100%;width:0;background:var(--gold);transition:width .3s}
+@media (prefers-reduced-motion:reduce){.bar i,#corner,#status{transition:none}}
+button{font:inherit;font-size:17px;min-height:44px;padding:8px 22px;border:3px solid #000;background:var(--gold);color:#111;cursor:pointer;box-shadow:4px 4px 0 #000}
+button:hover{background:#ffd84d}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);box-shadow:none;font-size:14px;min-height:36px;padding:4px 12px}
+#err pre{max-width:100%;max-height:45%;overflow:auto;text-align:left;font:12px/1.4 ui-monospace,Consolas,monospace;background:#000c;padding:10px;border:1px solid #f66;color:#fdd;white-space:pre-wrap}
+.keys{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:4px 0 0;padding:0;list-style:none;max-width:720px}
+.keys li{background:#0009;border:1px solid #ffffff2a;padding:4px 10px;font-size:14px;color:var(--ink)}
+.keys b{color:var(--gold);font-weight:inherit}
+/* full-screen button: top-right, fades out while you play until the mouse moves */
+#corner{position:absolute;top:10px;right:10px;z-index:5;transition:opacity .3s}
+#corner.idle{opacity:0;pointer-events:none}
+#corner[hidden]{display:none}
+/* save messages: a small note bottom-left that fades after a few seconds */
+#status{position:absolute;left:12px;bottom:10px;z-index:5;max-width:min(70vw,640px);padding:3px 10px;background:#000b;border:1px solid #ffffff2a;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .4s}
+#status:empty,#status.gone{opacity:0}
+</style>
+</head>
+<body>
+
+<div id="frame">
+  <canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Chasing Legacy game screen"></canvas>
+  <div class="cover" id="loading">
+    <h2>CHASING LEGACY</h2>
+    <p id="step">Starting up&hellip;</p>
+    <div class="bar" role="progressbar" aria-label="Loading"><i id="fill"></i></div>
+    <p class="hint">First visit downloads about 14 MB. After that it loads faster.</p>
+  </div>
+  <div class="cover" id="start" hidden>
+    <h2>CHASING LEGACY</h2>
+    <p>High school cross country &amp; track, then NCAA D1.</p>
+    <p id="saveinfo"></p>
+    <button id="play">Click to play</button>
+    <ul class="keys">
+      <li><b>&uarr; &darr;</b> effort / menus</li>
+      <li><b>Space</b> kick</li>
+      <li><b>&larr; &rarr;</b> move / change</li>
+      <li><b>Enter</b> race / select</li>
+      <li><b>N</b> ESPN News</li>
+      <li><b>R</b> rankings</li>
+      <li><b>B</b> record book</li>
+      <li><b>Q</b> quick-sim a race</li>
+      <li><b>P</b> pause</li>
+      <li><b>Esc</b> back / save &amp; quit</li>
+    </ul>
+    <p class="hint" id="fshint"></p>
+  </div>
+  <div class="cover" id="err" hidden>
+    <h2 style="font-size:32px">The game hit an error</h2>
+    <p>Your last save is safe. Reload the page to keep playing.</p>
+    <pre id="errtext"></pre>
+    <button id="copyerr" class="ghost">Copy error</button>
+  </div>
+  <div id="corner"><button class="ghost" id="fs">Full screen</button></div>
+  <div id="status" aria-live="polite"></div>
+</div>
+<script>
+{
+// ===================================================================== canvas helpers (used by pygame/__init__.py)
+const S = [null], freeIds = [];
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, h); const x = c.getContext('2d'); x.imageSmoothingEnabled = false; return [c, x]; };
+const add = o => { const id = freeIds.length ? freeIds.pop() : S.length; S[id] = o; return id; };
+const rgba = (r, g, b, a) => 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 255) + ')';
+const nums = s => s.split(',').map(Number);
+const FONTS = {}, fontOf = px => FONTS[px] || (FONTS[px] = px + 'px XCSans, Arial, sans-serif');
+const [, MX] = mk(1, 1);
+const TWO_PI = Math.PI * 2;
+
+window.PG = {
+  make(w, h, alpha) {
+    const [c, x] = mk(w, h);
+    if (!alpha) { x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); }
+    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 });
+  },
+  main(w, h) {
+    const c = document.getElementById('screen');
+    c.width = w; c.height = h;
+    const x = c.getContext('2d'); x.imageSmoothingEnabled = false;
+    x.fillStyle = '#000'; x.fillRect(0, 0, w, h);
+    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 });
+  },
+  free(id) { if (S[id]) { S[id] = null; freeIds.push(id); } },
+  fill(id, r, g, b, a, x, y, w, h) {
+    if (w <= 0 || h <= 0) return;
+    const X = S[id].x;
+    if (a < 255) { X.clearRect(x, y, w, h); if (a <= 0) return; }
+    X.fillStyle = rgba(r, g, b, a); X.fillRect(x, y, w, h);
+  },
+  mult(id, r, g, b, a) {           // fill(..., special_flags=BLEND_RGBA_MULT): tint, keep the shape's alpha
+    const s = S[id], X = s.x, [t, tx] = mk(s.c.width, s.c.height);
+    tx.drawImage(s.c, 0, 0);
+    X.save();
+    X.globalCompositeOperation = 'multiply'; X.fillStyle = rgba(r, g, b, 255); X.fillRect(0, 0, s.c.width, s.c.height);
+    X.globalCompositeOperation = 'destination-in'; X.drawImage(t, 0, 0);
+    X.restore();
+    if (a < 255) { X.save(); X.globalCompositeOperation = 'destination-in'; X.fillStyle = rgba(0, 0, 0, a); X.fillRect(0, 0, s.c.width, s.c.height); X.restore(); }
+  },
+  blit(d, si, x, y, sx, sy, sw, sh) {
+    const s = S[si];
+    if (sx < 0) { x -= sx; sw += sx; sx = 0; }
+    if (sy < 0) { y -= sy; sh += sy; sy = 0; }
+    sw = Math.min(sw, s.w - sx); sh = Math.min(sh, s.h - sy);
+    if (sw <= 0 || sh <= 0) return;
+    const X = S[d].x;
+    if (s.a !== 1) X.globalAlpha = s.a;
+    X.drawImage(s.c, s.ox + sx, s.oy + sy, sw, sh, x, y, sw, sh);
+    if (s.a !== 1) X.globalAlpha = 1;
+  },
+  scale(si, di, w, h) {
+    const s = S[si], X = S[di].x;
+    if (w <= 0 || h <= 0 || s.w <= 0 || s.h <= 0) return;
+    X.imageSmoothingEnabled = false;
+    if (s.a !== 1) X.globalAlpha = s.a;
+    X.drawImage(s.c, s.ox, s.oy, s.w, s.h, 0, 0, w, h);
+    if (s.a !== 1) X.globalAlpha = 1;
+  },
+  copy(si) {
+    const s = S[si], [c, x] = mk(s.w, s.h);
+    if (s.w > 0 && s.h > 0) x.drawImage(s.c, s.ox, s.oy, s.w, s.h, 0, 0, s.w, s.h);
+    return add({ c, x, w: s.w, h: s.h, a: s.a, cl: false, ox: 0, oy: 0 });
+  },
+  view(si, x, y, w, h) {
+    const s = S[si];
+    return add({ c: s.c, x: s.x, w, h, a: s.a, cl: false, ox: s.ox + x, oy: s.oy + y, view: true });
+  },
+  clip(id, on, x, y, w, h) {
+    const s = S[id], X = s.x;
+    if (s.cl) { X.restore(); s.cl = false; }
+    if (on) { X.save(); X.beginPath(); X.rect(x, y, w, h); X.clip(); s.cl = true; }
+  },
+  alpha(id, a) { S[id].a = a / 255; },
+  rect(id, r, g, b, a, x, y, w, h, width) {
+    const X = S[id].x;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    X.fillStyle = rgba(r, g, b, a);
+    if (width <= 0) { X.fillRect(x, y, w, h); return; }
+    const t = Math.min(width, Math.ceil(w / 2), Math.ceil(h / 2));
+    X.fillRect(x, y, w, t); X.fillRect(x, y + h - t, w, t);
+    X.fillRect(x, y + t, t, h - 2 * t); X.fillRect(x + w - t, y + t, t, h - 2 * t);
+  },
+  circle(id, r, g, b, a, cx, cy, rad, width) {
+    if (rad <= 0) return;
+    const X = S[id].x;
+    X.beginPath();
+    if (width <= 0 || width >= rad) { X.arc(cx, cy, rad, 0, TWO_PI); X.fillStyle = rgba(r, g, b, a); X.fill(); }
+    else { X.arc(cx, cy, rad - width / 2, 0, TWO_PI); X.lineWidth = width; X.strokeStyle = rgba(r, g, b, a); X.stroke(); }
+  },
+  ellipse(id, r, g, b, a, x, y, w, h, width) {
+    if (w <= 0 || h <= 0) return;
+    const X = S[id].x;
+    X.beginPath(); X.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, TWO_PI);
+    if (width <= 0) { X.fillStyle = rgba(r, g, b, a); X.fill(); }
+    else { X.lineWidth = width; X.strokeStyle = rgba(r, g, b, a); X.stroke(); }
+  },
+  poly(id, r, g, b, a, pts, width) {
+    const p = nums(pts); if (p.length < 6) return;
+    const X = S[id].x;
+    X.beginPath(); X.moveTo(p[0], p[1]);
+    for (let i = 2; i < p.length; i += 2) X.lineTo(p[i], p[i + 1]);
+    X.closePath();
+    if (width <= 0) { X.fillStyle = rgba(r, g, b, a); X.fill(); }
+    else { X.lineWidth = width; X.strokeStyle = rgba(r, g, b, a); X.stroke(); }
+  },
+  line(id, r, g, b, a, pts, width, closed) {
+    const p = nums(pts); if (p.length < 4) return;
+    const X = S[id].x, o = width % 2 ? 0.5 : 0;
+    X.beginPath(); X.moveTo(p[0] + o, p[1] + o);
+    for (let i = 2; i < p.length; i += 2) X.lineTo(p[i] + o, p[i + 1] + o);
+    if (closed) X.closePath();
+    X.lineWidth = width; X.lineCap = 'butt'; X.strokeStyle = rgba(r, g, b, a); X.stroke();
+  },
+  measure(px, s) { MX.font = fontOf(px); return Math.ceil(MX.measureText(s).width); },
+  text(px, asc, h, s, r, g, b) {   // pygame renders the game's text without anti-aliasing: keep it crisp
+    MX.font = fontOf(px);
+    const w = s ? Math.ceil(MX.measureText(s).width) : 0;
+    const [c, x] = mk(w, h);
+    if (w > 0) {
+      x.font = fontOf(px); x.textBaseline = 'alphabetic'; x.fillStyle = rgba(r, g, b, 255);
+      x.fillText(s, 0, asc);
+      const im = x.getImageData(0, 0, c.width, c.height), d = im.data;
+      for (let i = 3; i < d.length; i += 4) d[i] = d[i] >= 128 ? 255 : 0;
+      x.putImageData(im, 0, 0);
+    }
+    return [add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 }), w];
+  },
+  // keyboard, read by pygame.event / pygame.key
+  events() { const s = KQ.join('\n'); KQ.length = 0; return s; },
+  held(k) { return HELD.has(k) ? 1 : 0; },
+  mods() { return MODS; },
+};
+
+// ===================================================================== keyboard
+const KQ = [], HELD = new Set();
+let MODS = 0, running = false;
+const SPECIAL = { Enter: [13, '\r'], Escape: [27, '\x1b'], ' ': [32, ' '], Spacebar: [32, ' '], Tab: [9, '\t'],
+  Backspace: [8, '\b'], ArrowUp: [1073741906, ''], ArrowDown: [1073741905, ''], ArrowLeft: [1073741904, ''], ArrowRight: [1073741903, ''] };
+const keyInfo = e => SPECIAL[e.key] || (e.key.length === 1 ? [e.key.toLowerCase().charCodeAt(0), e.key] : null);
+addEventListener('keydown', e => {
+  if (!running || e.ctrlKey || e.metaKey) return;
+  const k = keyInfo(e); if (!k) return;
+  e.preventDefault();
+  MODS = (e.shiftKey ? 1 : 0) | (e.altKey ? 256 : 0);
+  HELD.add(k[0]);
+  if (!e.repeat) KQ.push(768 + '\t' + k[0] + '\t' + MODS + '\t' + k[1]);
+});
+addEventListener('keyup', e => {
+  const k = keyInfo(e); if (k) HELD.delete(k[0]);
+  MODS = (e.shiftKey ? 1 : 0) | (e.altKey ? 256 : 0);
+});
+addEventListener('blur', () => { HELD.clear(); MODS = 0; });
+
+// ===================================================================== page bits
+const $ = id => document.getElementById(id);
+const step = (txt, pct) => { $('step').textContent = txt; $('fill').style.width = pct + '%'; };
+const status = txt => {
+  const el = $('status');
+  el.textContent = txt; el.classList.remove('gone');
+  clearTimeout(status.t); status.t = setTimeout(() => el.classList.add('gone'), 5000);
+};
+const timeNow = () => new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+function showError(msg) {
+  running = false;
+  $('loading').hidden = true; $('start').hidden = true;
+  $('errtext').textContent = String(msg).slice(-4000);
+  $('err').hidden = false;
+}
+$('copyerr').addEventListener('click', () => {
+  navigator.clipboard.writeText($('errtext').textContent).then(() => { $('copyerr').textContent = 'Copied'; }, () => { $('copyerr').textContent = 'Copy blocked: select the text instead'; });
+});
+// ===================================================================== full screen
+// The page always fills the window. Play also asks the browser for real full screen; in Chrome, Esc is kept
+// for the game (hold Esc to leave full screen). Where full screen is not allowed, the page just fills the window.
+const canFS = !!(document.fullscreenEnabled && document.documentElement.requestFullscreen);
+const lockable = !!(navigator.keyboard && navigator.keyboard.lock);
+async function enterFS() {
+  if (!canFS || document.fullscreenElement) return;
+  try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) { return; }
+  try { if (lockable) await navigator.keyboard.lock(['Escape']); } catch (e) {}
+}
+function toggleFS() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else enterFS();
+}
+document.addEventListener('fullscreenchange', () => {
+  $('fs').textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
+  $('screen').focus({ preventScroll: true });
+});
+$('fs').addEventListener('click', () => { toggleFS(); $('screen').focus({ preventScroll: true }); });
+$('corner').hidden = !canFS;
+$('fshint').textContent = !canFS ? '' : lockable
+  ? 'The game opens in full screen. Hold Esc to leave full screen; the button in the top-right corner switches it back on.'
+  : 'The game opens in full screen. Esc leaves full screen; the button in the top-right corner switches it back on.';
+// While you play, the mouse pointer and the full-screen button hide until the mouse moves.
+let idleT = 0;
+function wake() {
+  $('frame').classList.remove('idle'); $('corner').classList.remove('idle');
+  clearTimeout(idleT);
+  idleT = setTimeout(() => { if (running) { $('frame').classList.add('idle'); $('corner').classList.add('idle'); } }, 2500);
+}
+addEventListener('mousemove', wake);
+$('screen').addEventListener('mousedown', () => $('screen').focus({ preventScroll: true }));
+
+// ===================================================================== saving (your Claude account, with this browser as a backup)
+const LOCAL_KEY = 'xc-career-save-v1', CHUNK = 150000;
+const SAVE = { db: null, uid: null, cloud: false, meta: null, pending: null, busy: false };
+const localGet = () => { try { return localStorage.getItem(LOCAL_KEY); } catch (e) { return null; } };
+const localSet = s => { try { localStorage.setItem(LOCAL_KEY, s); return true; } catch (e) { return false; } };
+const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
+const docPath = name => 'data/users/' + SAVE.uid + '/' + name;
+
+async function loadSave() {
+  const use = window.claude && window.claude.use;
+  if (!use) return { data: localGet(), where: 'this browser' };
+  try {
+    const [db, user] = await within(Promise.all([window.claude.use('db'), window.claude.use('user')]), 20000);
+    if (!db || !user) return { data: localGet(), where: 'this browser' };
+    SAVE.db = db;
+    SAVE.uid = await within(user.id(), 10000);
+    const meta = await within(db.doc(docPath('save_meta')).get(), 10000);
+    if (!meta.exists) {
+      // Nothing saved yet. Only trust "nothing" when it came from the server, not a cache.
+      SAVE.cloud = !(meta.metadata && meta.metadata.fromCache);
+      return { data: localGet(), where: 'this browser' };
+    }
+    const m = meta.data();
+    const parts = [];
+    for (let i = 0; i < m.n; i++) {
+      const snap = await within(db.doc(docPath('save_' + m.g + '_' + i)).get(), 10000);
+      if (!snap.exists) throw new Error('missing part ' + i);
+      parts.push(snap.data().d);
+    }
+    SAVE.meta = { g: m.g, n: m.n };
+    SAVE.cloud = true;
+    return { data: parts.join(''), where: 'your Claude account' };
+  } catch (e) {
+    SAVE.cloud = false;   // could not read the account save: never overwrite it this visit
+    return { data: localGet(), where: 'this browser', warn: 'Could not reach your account save, so this visit saves in this browser only. Reload to try again.' };
+  }
+}
+
+async function writeCloud() {
+  if (SAVE.busy) return;
+  SAVE.busy = true;
+  try {
+    while (SAVE.pending) {
+      const s = SAVE.pending; SAVE.pending = null;
+      const g = Date.now().toString(36), n = Math.ceil(s.length / CHUNK);
+      status('Saving to your Claude account…');
+      for (let i = 0; i < n; i++) await SAVE.db.doc(docPath('save_' + g + '_' + i)).set({ d: s.slice(i * CHUNK, (i + 1) * CHUNK) });
+      await SAVE.db.doc(docPath('save_meta')).set({ g, n, len: s.length, v: 1, at: Date.now() });
+      const old = SAVE.meta; SAVE.meta = { g, n };
+      if (old && old.g !== g) for (let i = 0; i < old.n; i++) { try { await SAVE.db.doc(docPath('save_' + old.g + '_' + i)).delete(); } catch (e) {} }
+      status('Saved to your Claude account at ' + timeNow());
+    }
+  } catch (e) {
+    status('Account save failed; saved in this browser at ' + timeNow());
+  }
+  SAVE.busy = false;
+}
+
+window.XC = {
+  persist(s) {
+    const local = localSet(s);
+    if (SAVE.cloud) { SAVE.pending = s; writeCloud(); }
+    else status(local ? 'Saved in this browser at ' + timeNow() : 'Could not save in this browser.');
+  },
+  toast(s) { status(s); },
+};
+
+// ===================================================================== start up
+const BOOT = `
+import sys, os, zlib, base64
+sys.path.insert(0, "/game")
+os.chdir("/game")
+import pygame
+import xc_career_mode as xc
+from js import XC
+
+if SAVE_B64:
+    try:
+        with open(xc.SAVE_PATH, "wb") as f:
+            f.write(zlib.decompress(base64.b64decode(SAVE_B64)))
+    except Exception as e:
+        print("could not restore save:", e)
+
+_orig_save = xc.Game.save
+def _save(self):
+    _orig_save(self)
+    try:
+        with open(xc.SAVE_PATH, "rb") as f:
+            XC.persist(base64.b64encode(zlib.compress(f.read(), 6)).decode())
+    except OSError:
+        pass
+xc.Game.save = _save
+
+# Building the world takes a few seconds: show the loading text for one frame first.
+_orig_new = xc.Game.new_career
+def _new_career(self, school, idx):
+    self._web_pending = (school, idx)
+    self.draw_loading("Building the 2026 world: 1,000 high school teams + 88 D1 programs...")
+    self.state = "webbuild"
+def _st_webbuild(self, dt, events):
+    school, idx = self._web_pending
+    _orig_new(self, school, idx)
+xc.Game.new_career = _new_career
+xc.Game.st_webbuild = _st_webbuild
+
+game = xc.Game()
+
+def frame():
+    try:
+        dt = min(0.05, game.clk.tick(xc.FPS) / 1000.0)
+        game.t += dt
+        events = pygame.event.get()
+        getattr(game, "st_" + game.state)(dt, events)
+    except SystemExit:
+        game.save()
+        game.goto("title")
+        XC.toast("Saved. You can close this tab whenever you like.")
+`;
+
+// Python itself comes from Pyodide's official CDN (a local copy only when testing on this computer).
+// Python (Pyodide) is part of this page's own files. Its standard library ships as the readable
+// source files in python_stdlib.json; Pyodide wants them as one zip, so it is put together here, in memory.
+const PYODIDE = new URL('pyodide/', location.href).href;
+const loadScript = src => new Promise((ok, no) => {
+  const s = document.createElement('script'); s.src = src; s.onload = ok;
+  s.onerror = () => no(new Error('Could not load ' + src));
+  document.head.appendChild(s);
+});
+const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c; });
+const crc32 = b => { let c = ~0; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return ~c >>> 0; };
+function zipOf(files) {           // a plain stored (uncompressed) zip
+  const enc = new TextEncoder(), parts = [], dir = [];
+  let off = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const n = enc.encode(name), d = enc.encode(text), crc = crc32(d);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x800, true);
+    h.setUint32(14, crc, true); h.setUint32(18, d.length, true); h.setUint32(22, d.length, true); h.setUint16(26, n.length, true);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x800, true);
+    c.setUint32(16, crc, true); c.setUint32(20, d.length, true); c.setUint32(24, d.length, true); c.setUint16(28, n.length, true);
+    c.setUint32(42, off, true);
+    parts.push(h, n, d); dir.push(c, n);
+    off += 30 + n.length + d.length;
+  }
+  const size = dir.reduce((s, p) => s + p.byteLength, 0), e = new DataView(new ArrayBuffer(22)), count = Object.keys(files).length;
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, count, true); e.setUint16(10, count, true); e.setUint32(12, size, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...dir, e], { type: 'application/zip' });
+}
+
+async function boot() {
+  try {
+    step('Loading Python (step 1 of 3)…', 10);
+    const t0 = performance.now();
+    const tick = setInterval(() => { const s = (performance.now() - t0) / 1000; $('fill').style.width = Math.min(60, 10 + s * 4) + '%'; }, 250);
+    const stdlib = fetch('python_stdlib.json').then(r => { if (!r.ok) throw new Error('python_stdlib.json: HTTP ' + r.status); return r.json(); })
+      .then(files => URL.createObjectURL(zipOf(files)));
+    const [py, files, save] = await Promise.all([
+      Promise.all([loadScript(PYODIDE + 'pyodide.js'), stdlib]).then(([, url]) => loadPyodide({ indexURL: PYODIDE, stdLibURL: url })),
+      Promise.all(['xc_career_mode.txt', 'pygame_stand_in.txt', 'freesansbold.ttf'].map(f => fetch(f).then(r => { if (!r.ok) throw new Error(f + ': HTTP ' + r.status); return r.arrayBuffer(); }))),
+      loadSave(),
+    ]);
+    clearInterval(tick);
+    step('Loading the game (step 2 of 3)…', 70);
+    const face = new FontFace('XCSans', files[2]);
+    await face.load(); document.fonts.add(face);
+    py.FS.mkdirTree('/game/pygame');
+    py.FS.writeFile('/game/xc_career_mode.py', new Uint8Array(files[0]));
+    py.FS.writeFile('/game/pygame/__init__.py', new Uint8Array(files[1]));
+    step('Building your runner (step 3 of 3)…', 85);
+    await new Promise(r => setTimeout(r, 30));
+    py.globals.set('SAVE_B64', save.data || '');
+    py.runPython(BOOT);
+    const frame = py.globals.get('frame');
+    step('Ready', 100);
+    $('saveinfo').textContent = save.data ? 'Saved career found in ' + save.where + '. Pick Continue Career on the title screen.' : 'No saved career yet. Pick New Career to start.';
+    if (save.warn) status(save.warn);
+    else status(SAVE.cloud ? 'Saves go to your Claude account.' : 'Saves go to this browser.');
+    $('loading').hidden = true;
+    $('start').hidden = false;
+    $('play').focus({ preventScroll: true });
+    $('play').addEventListener('click', () => {
+      enterFS();                      // must run inside the click itself
+      $('start').hidden = true;
+      running = true;
+      wake();
+      $('screen').focus({ preventScroll: true });
+      const loop = () => {
+        if (!running) return;
+        try { frame(); } catch (e) { showError(e && e.message ? e.message : e); return; }
+        requestAnimationFrame(loop);
+      };
+      requestAnimationFrame(loop);
+    }, { once: true });
+  } catch (e) {
+    showError('Could not start the game.\n\n' + (e && e.stack ? e.stack : e));
+  }
+}
+boot();
+}
+</script>
+</body>
+</html>
