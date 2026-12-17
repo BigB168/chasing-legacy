@@ -1164,6 +1164,16 @@ STYLE = {
 SKINS = [(255, 220, 185), (234, 192, 150), (198, 140, 95), (141, 92, 60), (95, 62, 40)]
 HAIRS = [(30, 20, 15), (80, 50, 25), (160, 110, 50), (220, 190, 120), (15, 15, 15), (120, 40, 20)]
 SHOES = [(255, 90, 0), (0, 200, 255), (255, 240, 0), (255, 60, 160), (80, 255, 120), (250, 250, 250)]
+HAIR_NAMES = ("Dark brown", "Brown", "Light brown", "Blonde", "Black", "Red")
+SHOE_NAMES = ("Orange", "Sky blue", "Yellow", "Pink", "Neon green", "White")
+LOOK_STYLES = ("short", "buzz", "curly", "ponytail", "bun")
+RUNNER_TYPES = (
+    ("Balanced", {"endurance": 50, "kick": 50, "hills": 50, "speed": 50}),
+    ("Kicker", {"endurance": 53, "kick": 54, "hills": 40, "speed": 53}),
+    ("Hill climber", {"endurance": 45, "kick": 53, "hills": 60, "speed": 42}),
+    ("Grinder", {"endurance": 54, "kick": 53, "hills": 45, "speed": 48}),
+)
+RTYPE_NAMES = tuple(n for n, _ in RUNNER_TYPES)
 TARGET_SECS = {"xc": 170.0, "400": 40.0, "800": 55.0, "1500": 78.0, "1600": 80.0, "1609": 82.0, "3000": 100.0,
                "3200": 115.0, "5000": 130.0, "10000": 170.0}
 
@@ -1633,6 +1643,7 @@ class Runner:
         self.skin = rng.randrange(5)
         self.hair = rng.randrange(6)
         self.shoe = rng.randrange(6)
+        self.style = None          # chosen hairstyle; None = worked out from the name when drawn
         self.d = self.u = self.v = self.vb = 0.0
         self.energy = 100.0
         self.done = False
@@ -2102,7 +2113,7 @@ def career_runner(path=None):
         return None
     if g not in ("M", "F"):
         return None
-    p = dict(name=name, gender=g, rating=rating, level="career")
+    p = dict(name=name, gender=g, rating=rating, level="career", look=fix_look(c.get("look"), name, g == "F"))
     for k in PERSON_STATS:
         v = c.get(k, 50)
         p[k] = v if isinstance(v, (int, float)) else 50
@@ -2191,6 +2202,8 @@ def make_mode_race(spec, rng):
     for k, pp in enumerate(people):
         r = Runner(pp["name"], "P%d" % (k + 1), (pp["prim"], pp["sec"]), race_rating(pp, ev), player=True,
                    female=g == "F", rng=rng)
+        if pp.get("look"):
+            apply_look(r, pp["look"])
         r.tag = ("P%d" % (k + 1)) if len(people) > 1 else None
         humans.append((r, person_stats(pp)))
     if spec.get("field") is not None:
@@ -2211,6 +2224,8 @@ def even_pace_time(cdef, dist, ev, wx, person, gender):
         course = Course(cdef, dist, wx)
         p = Runner(person["name"], "P1", (person["prim"], person["sec"]), race_rating(person, ev), player=True,
                    female=gender == "F", rng=random.Random(0))
+        if person.get("look"):
+            apply_look(p, person["look"])
         race = Race(dict(name="pace", kind="mode"), course, [p], p, gender, person_stats(person), wx, ev)
         race.state = "run"
         guard = 0
@@ -2539,6 +2554,48 @@ def hair_style(name, female):
     return styles[stable_hash(name) % len(styles)]
 
 
+def type_stats(rtype):
+    """The four starting stats of a runner type (an unknown type counts as Balanced)."""
+    return dict(dict(RUNNER_TYPES).get(rtype, RUNNER_TYPES[0][1]))
+
+
+def new_form():
+    """The Create Your Runner form as it starts: a Boys' runner with the default look."""
+    return {"name": "", "gender": "M", "diff": "Normal", "field": 0,
+            "skin": 1, "hair": 1, "style": "short", "shoe": 0, "rtype": "Balanced"}
+
+
+def look_preview_view(t):
+    """Which side of the preview runner shows at time t: front, back, side, about 1.5 s each."""
+    return ("front", "back", "side")[int(t / 1.5) % 3]
+
+
+def look_from_name(name, female):
+    """A stable look for a name (no random numbers): the same every time."""
+    return {"skin": stable_hash("skin:" + str(name)) % len(SKINS),
+            "hair": stable_hash("hair:" + str(name)) % len(HAIRS),
+            "style": hair_style(name, female),
+            "shoe": stable_hash("shoe:" + str(name)) % len(SHOES)}
+
+
+def fix_look(look, name, female):
+    """A look with every bad or missing field replaced by the name's look."""
+    base = look_from_name(name, female)
+    if not isinstance(look, dict):
+        return base
+    out = {}
+    for k, n in (("skin", len(SKINS)), ("hair", len(HAIRS)), ("shoe", len(SHOES))):
+        v = look.get(k)
+        out[k] = v if type(v) is int and 0 <= v < n else base[k]
+    v = look.get("style")
+    out["style"] = v if isinstance(v, str) and v in LOOK_STYLES else base["style"]
+    return out
+
+
+def apply_look(r, look):
+    r.skin, r.hair, r.shoe, r.style = look["skin"], look["hair"], look["shoe"], look["style"]
+
+
 def stride_frame(t, wp):
     """Which of the RUN_FRAMES poses a runner shows at time t (wp staggers runners); one stride = 4/9 s."""
     return int(t * 18 + wp * 6) % RUN_FRAMES
@@ -2714,7 +2771,7 @@ def make_runner_small(prim, sec, skin, hair, shoe, frame, female, style="short")
     R(skin, 3, 1, 1, 2)
     R(skin, 8, 1, 1, 2)
     R(skin, 5, 4, 2, 1)
-    if female or style in ("ponytail", "bun"):
+    if style in ("ponytail", "bun"):
         R(hair, 5, 3, 2, 4)
     R(prim, 3, 5, 6, 7)
     R(shade(prim, 1.25), 3, 5, 1, 7)
@@ -2750,7 +2807,7 @@ def px_line(s, col, p0, p1, w=2):
         s.fill(col, (int(round(x0 + (x1 - x0) * t)) - o, int(round(y0 + (y1 - y0) * t)) - o, w, w))
 
 
-def make_front_runner(prim, sec, skin, hair, female, medal=None, style=None):
+def make_front_runner(prim, sec, skin, hair, female, medal=None, style=None, shoe=None):
     """Front view 24x48 for podiums and signing day: face, arms raised, medal on the chest when given."""
     s = pygame.Surface((24, 48), pygame.SRCALPHA)
     prim, sec, skin, hair = tuple(prim), tuple(sec), tuple(skin), tuple(hair)
@@ -2834,7 +2891,7 @@ def make_front_runner(prim, sec, skin, hair, female, medal=None, style=None):
         R(sl, x, 31, 1, 11)
         R(sd, x + 2, 31, 1, 11)
         R(SOCK_COL, x, 42, 3, 2)
-        R((240, 240, 240), x, 44, 3, 3)
+        R(tuple(shoe) if shoe else (240, 240, 240), x, 44, 3, 3)
         R(SOLE_COL, x, 47, 3, 1)
     return s
 
@@ -3637,6 +3694,26 @@ class Render:
             self.cache[key] = r
         return r
 
+    def draw_look_preview(self, S, look, female, prim, sec, x, y, t):
+        """A panel at (x, y) with the runner at 2x, turning front, back, side as t runs on."""
+        view = look_preview_view(t)
+        skin, hair, shoe = SKINS[look["skin"]], HAIRS[look["hair"]], SHOES[look["shoe"]]
+        style = look["style"]
+        key = ("lookprev", view, look["skin"], look["hair"], look["shoe"], style, bool(female), prim, sec)
+
+        def make():
+            if view == "front":
+                im = make_front_runner(prim, sec, skin, hair, female, style=style, shoe=shoe)
+            elif view == "back":
+                im = make_runner_img(prim, sec, skin, hair, shoe, 0, female, style=style)
+            else:
+                im = make_side_runner(prim, sec, skin, hair, shoe, 0, female, style=style)
+            return pygame.transform.scale(im, (im.get_width() * 2, im.get_height() * 2))
+        im = self.img(key, make)
+        self.panel(S, (x, y, 200, 130), (30, 35, 60), (255, 220, 0))
+        S.blit(im, (x + (200 - im.get_width()) // 2, y + 6))
+        self.txt(S, view.capitalize(), (x + 100, y + 108), self.f12, (180, 220, 255), center=True)
+
     def scaled(self, im, w, h):
         key = (id(im), w, h)
         r = self.scache.get(key)
@@ -3648,7 +3725,7 @@ class Render:
         return r
 
     def runner_img(self, r, frame, h_px=48.0):
-        style = hair_style(r.name, r.female)
+        style = r.style or hair_style(r.name, r.female)
         small = h_px < LOD_PX
         key = ("run", r.prim, r.sec, r.skin, r.hair, r.shoe, frame, r.female, style, small)
         im = self.rcache.get(key)
@@ -4228,7 +4305,8 @@ class Render:
         """The record you're chasing: your own runner, see-through and pale blue, with its name above."""
         p = race.p
         h = 1.75 * sc
-        key = ("ghost", p.prim, p.sec, p.skin, p.hair, p.shoe, frame, p.female, h < LOD_PX)
+        key = ("ghost", p.prim, p.sec, p.skin, p.hair, p.shoe, frame, p.female, h < LOD_PX,
+               p.style or hair_style(p.name, p.female))
 
         def make():
             im = self.runner_img(p, frame, h).copy()
@@ -4959,7 +5037,7 @@ class Game(Render):
         self.flash = 0.0
         self.confirm = False
         self.paused = False
-        self.form = {"name": "", "gender": "M", "diff": "Normal", "field": 0}
+        self.form = new_form()
         self.forced = False
         self.next_after = "hub"
         self.portal_offers = None
@@ -5032,6 +5110,9 @@ class Game(Render):
         self.world.d.setdefault("records", {})
         self.world.d.setdefault("rec_news", [])
         c.setdefault("rec_seen", 0)
+        if c.get("rtype") not in RTYPE_NAMES:
+            c["rtype"] = "Balanced"
+        c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
         if c.get("resume") == "trackpick" and c.get("season") not in TRACK_SEASONS:
             c["season"] = "TRACK"          # saved at the HS event pick before college track existed
         if "rivals" not in c:
@@ -5314,7 +5395,7 @@ class Game(Render):
         self.present(S)
         if self.menu_nav(keys, len(opts)):
             if self.sel == 0:
-                self.form = {"name": "", "gender": "M", "diff": "Normal", "field": 0}
+                self.form = new_form()
                 self.goto("create")
             elif self.sel == 1 and has_save and self.load():
                 self.forced = self.C.get("phase") == "HSDONE"
@@ -5350,7 +5431,7 @@ class Game(Render):
             "- Races build fitness too. Stats gain less as they climb. Recovery week before a championship = taper (+2%).",
             "SEASONS",
             "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year.",
-            "- R rankings, N ESPN NEWS (every week's rankings), O offers. Q in a race preview = quick-sim.",
+            "- R rankings, N ESPN NEWS (every week's rankings), O offers, L your look. Q in a race preview = quick-sim.",
             "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
             "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
             "- Daily Challenge: the same race for everyone each day. Beat the bronze, silver and gold times; keep a streak.",
@@ -5792,18 +5873,22 @@ class Game(Render):
     # ============================================================ CREATE
     def st_create(self, dt, events):
         f = self.form
+        for k, v in new_form().items():
+            f.setdefault(k, v)
         S = self.ui
         self.bg_ui(S)
+        NF = 9                                  # Name, Division, Skin, Hair, Style, Shoes, Type, Difficulty, START
         for e in events:
             if e.type != pygame.KEYDOWN:
                 continue
             if e.key == pygame.K_ESCAPE:
                 self.goto("title")
                 return
+            d = 1 if e.key == pygame.K_RIGHT else -1
             if e.key == pygame.K_UP:
-                f["field"] = (f["field"] - 1) % 4
+                f["field"] = (f["field"] - 1) % NF
             elif e.key in (pygame.K_DOWN, pygame.K_TAB):
-                f["field"] = (f["field"] + 1) % 4
+                f["field"] = (f["field"] + 1) % NF
             elif f["field"] == 0:
                 if e.key == pygame.K_BACKSPACE:
                     f["name"] = f["name"][:-1]
@@ -5811,13 +5896,28 @@ class Game(Render):
                     f["field"] = 1
                 elif e.unicode and e.unicode.isprintable() and len(f["name"]) < 18:
                     f["name"] += e.unicode
-            elif e.key in (pygame.K_LEFT, pygame.K_RIGHT) and f["field"] == 1:
-                f["gender"] = "F" if f["gender"] == "M" else "M"
-            elif e.key in (pygame.K_LEFT, pygame.K_RIGHT) and f["field"] == 2:
-                order = ["Easy", "Normal", "Hard"]
-                f["diff"] = order[(order.index(f["diff"]) + (1 if e.key == pygame.K_RIGHT else -1)) % 3]
+            elif e.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                n = f["field"]
+                if n == 1:
+                    # an untouched default hairstyle follows the division; a chosen one stays
+                    if f["style"] == ("short" if f["gender"] == "M" else "ponytail"):
+                        f["style"] = "ponytail" if f["gender"] == "M" else "short"
+                    f["gender"] = "F" if f["gender"] == "M" else "M"
+                elif n == 2:
+                    f["skin"] = (f["skin"] + d) % len(SKINS)
+                elif n == 3:
+                    f["hair"] = (f["hair"] + d) % len(HAIRS)
+                elif n == 4:
+                    f["style"] = LOOK_STYLES[(LOOK_STYLES.index(f["style"]) + d) % len(LOOK_STYLES)]
+                elif n == 5:
+                    f["shoe"] = (f["shoe"] + d) % len(SHOES)
+                elif n == 6:
+                    f["rtype"] = RTYPE_NAMES[(RTYPE_NAMES.index(f["rtype"]) + d) % len(RTYPE_NAMES)]
+                elif n == 7:
+                    order = ["Easy", "Normal", "Hard"]
+                    f["diff"] = order[(order.index(f["diff"]) + d) % 3]
             elif e.key == pygame.K_RETURN:
-                if f["field"] < 3:
+                if f["field"] < NF - 1:
                     f["field"] += 1
                 else:
                     if not f["name"].strip():
@@ -5826,19 +5926,83 @@ class Game(Render):
                     return
         self.title_bar(S, "CREATE YOUR RUNNER")
         rows = [("Name", f["name"] + ("_" if int(self.t * 2) % 2 and f["field"] == 0 else "")),
-                ("Division", "Boys" if f["gender"] == "M" else "Girls"), ("Difficulty", f["diff"]),
+                ("Division", "Boys" if f["gender"] == "M" else "Girls"),
+                ("Skin", "%d of %d" % (f["skin"] + 1, len(SKINS))),
+                ("Hair colour", HAIR_NAMES[f["hair"]]), ("Hairstyle", f["style"].capitalize()),
+                ("Shoes", SHOE_NAMES[f["shoe"]]), ("Type", f["rtype"]), ("Difficulty", f["diff"]),
                 ("", "START  >")]
+        y = 46
         for i, (k, v) in enumerate(rows):
-            y = 90 + i * 44
             col = (255, 220, 0) if f["field"] == i else (230, 230, 230)
-            self.panel(S, (120, y - 6, 400, 34), (30, 35, 60), col)
-            self.txt(S, k, (135, y), self.f16, col)
-            self.txt(S, ("< %s >" % v) if i in (1, 2) else v, (300, y), self.f16)
+            self.panel(S, (20, y - 3, 350, 22), (30, 35, 60), col)
+            self.txt(S, k, (30, y), self.f16, col)
+            self.txt(S, ("< %s >" % v) if 1 <= i <= 7 else v, (170, y), self.f16)
+            y += 24
+            if i == 6:
+                st = sorted(type_stats(f["rtype"]).items(), key=lambda kv: -kv[1])
+                self.txt(S, "   ".join("%s %d" % kv for kv in st), (30, y - 2), self.f10, (180, 220, 255))
+                y += 12
+        self.draw_look_preview(S, {k: f[k] for k in ("skin", "hair", "style", "shoe")}, f["gender"] == "F",
+                               (30, 40, 80), (255, 255, 255), 410, 60, self.t)
         self.txt(S, "You start as a freshman. Projected 5K: %s" % fmt_time(t5k(DIFF[f["diff"]], f["gender"])),
-                 (UI_W // 2, 272), self.f12, (180, 220, 255), center=True)
-        self.txt(S, "%s: %s" % (f["diff"], DIFF_RULES[f["diff"]]["note"]), (UI_W // 2, 292), self.f10,
+                 (UI_W // 2, 290), self.f12, (180, 220, 255), center=True)
+        self.txt(S, "%s: %s" % (f["diff"], DIFF_RULES[f["diff"]]["note"]), (UI_W // 2, 306), self.f10,
                  (255, 200, 120), center=True)
-        self.txt(S, "UP/DOWN pick field   LEFT/RIGHT change   ENTER next", (UI_W // 2, 320), self.f12, center=True)
+        self.txt(S, "UP/DOWN pick field   LEFT/RIGHT change   ENTER next", (UI_W // 2, 332), self.f12, center=True)
+        self.present(S)
+
+    def open_look(self):
+        self.lform = dict(self.C["look"])
+        self.goto("look")
+
+    def st_look(self, dt, events):
+        """YOUR LOOK (hub, L): change skin, hair and shoes; the runner type is shown but locked."""
+        c, f = self.C, self.lform
+        for e in events:
+            if e.type != pygame.KEYDOWN:
+                continue
+            if e.key == pygame.K_ESCAPE:
+                self.goto("hub")
+                return
+            if e.key == pygame.K_RETURN:
+                c["look"] = fix_look(f, c["name"], c["gender"] == "F")
+                self.save()
+                self.goto("hub")
+                return
+            if e.key == pygame.K_UP:
+                self.sel = (self.sel - 1) % 4
+            elif e.key == pygame.K_DOWN:
+                self.sel = (self.sel + 1) % 4
+            elif e.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                d = 1 if e.key == pygame.K_RIGHT else -1
+                if self.sel == 0:
+                    f["skin"] = (f["skin"] + d) % len(SKINS)
+                elif self.sel == 1:
+                    f["hair"] = (f["hair"] + d) % len(HAIRS)
+                elif self.sel == 2:
+                    f["style"] = LOOK_STYLES[(LOOK_STYLES.index(f["style"]) + d) % len(LOOK_STYLES)]
+                else:
+                    f["shoe"] = (f["shoe"] + d) % len(SHOES)
+        S = self.ui
+        self.bg_ui(S)
+        self.title_bar(S, "YOUR LOOK")
+        rows = [("Skin", "%d of %d" % (f["skin"] + 1, len(SKINS))), ("Hair colour", HAIR_NAMES[f["hair"]]),
+                ("Hairstyle", f["style"].capitalize()), ("Shoes", SHOE_NAMES[f["shoe"]])]
+        y = 50
+        for i, (k, v) in enumerate(rows):
+            col = (255, 220, 0) if self.sel == i else (230, 230, 230)
+            self.panel(S, (20, y - 3, 350, 22), (30, 35, 60), col)
+            self.txt(S, k, (30, y), self.f16, col)
+            self.txt(S, "< %s >" % v, (170, y), self.f16)
+            y += 26
+        rt = c.get("rtype", "Balanced")
+        self.txt(S, "Runner type: %s (locked)" % rt, (30, y + 8), self.f16, (180, 180, 190))
+        st = sorted(type_stats(rt).items(), key=lambda kv: -kv[1])
+        self.txt(S, "   ".join("%s %d" % kv for kv in st), (30, y + 32), self.f10, (180, 220, 255))
+        prim, sec = (tuple(x) for x in self.team_colors_key(self.my_team_key()))
+        self.draw_look_preview(S, f, c["gender"] == "F", prim, sec, 410, 60, self.t)
+        self.txt(S, "UP/DOWN pick  LEFT/RIGHT change  ENTER save  ESC back", (UI_W // 2, 332), self.f12,
+                 center=True)
         self.present(S)
 
     def st_pickstate(self, dt, events):
@@ -5919,13 +6083,15 @@ class Game(Render):
         self.world.d["ai_off"] = DIFF_RULES[f["diff"]]["ai"]
         name = f["name"].strip() or "Rookie Runner"
         self.world.add_player_hs(self.pick_state, school, name, DIFF[f["diff"]])
+        rtype = f.get("rtype") if f.get("rtype") in RTYPE_NAMES else "Balanced"
+        look = fix_look({k: f.get(k) for k in ("skin", "hair", "style", "shoe")}, name, g == "F")
         self.career = dict(name=name, gender=g, diff=f["diff"], state=self.pick_state, school=school, sidx=idx,
-                           rating=float(DIFF[f["diff"]]), endurance=50, kick=50, hills=50, speed=50, fresh=False,
+                           rating=float(DIFF[f["diff"]]), rtype=rtype, look=look, fresh=False,
                            fatigue=15.0, injury=0,
                            phase="HS", year=0, col_year=0, season="XC", schedule=[], idx=0, events=[],
                            alive={}, log=[], xc_perfs=[], track_pb={}, col_perfs=[], honors=[], offers={},
                            recruit_score=0, committed=None, college=None, flags={}, resume="hub",
-                           col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0)
+                           col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, **type_stats(rtype))
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -6721,9 +6887,9 @@ class Game(Render):
         if self.msg:
             self.txt(S, self.msg[:80], (UI_W // 2, UI_H - 42), self.f10, (255, 170, 90), center=True)
         go = "ENTER sit out (injured)" if c.get("injury", 0) > 0 else "ENTER race"
-        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  ESC save & quit" \
-            if c["phase"] == "HS" else go + "   N ESPN news   H honors   B record book   ESC save & quit"
-        font = self.f12 if self.f12.size(hint)[0] <= UI_W - 12 else self.f10
+        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  ESC save & quit" \
+            if c["phase"] == "HS" else go + "   N ESPN news   H honors   B record book   L look   ESC save & quit"
+        font = next((f for f in (self.f12, self.f10) if f.size(hint)[0] <= UI_W - 12), self.f8)
         self.txt(S, hint, (UI_W // 2, UI_H - 20), font, center=True)
         self.present(S)
         if pygame.K_ESCAPE in keys:
@@ -6742,6 +6908,8 @@ class Game(Render):
         elif pygame.K_b in keys:
             self.rb_back, self.rb_tab, self.rb_scroll = "hub", 0, 0
             self.goto("records")
+        elif pygame.K_l in keys:
+            self.open_look()
         elif pygame.K_RETURN in keys and self.current_meet():
             self.msg = ""
             if c.get("injury", 0) > 0:
@@ -6856,6 +7024,7 @@ class Game(Render):
         p = Runner(c["name"], key, self.team_colors_key(key), c["rating"] if rating is None else rating,
                    player=True, indiv=indiv, state=abbr, female=c["gender"] == "F", rng=rng, rid=rec["i"],
                    grade=rec["gr"])
+        apply_look(p, c["look"])
         R.append(p)
         return p
 
@@ -7671,7 +7840,7 @@ class Game(Render):
             S.fill((235, 235, 240), (x, top + 60, 56, 200 - top))
             self.txt(S, str(idx + 1), (x + 28, top + 66), self.f24, (40, 40, 60), center=True, shadow=False)
             im = make_front_runner(rr.prim, rr.sec, SKINS[rr.skin], HAIRS[rr.hair], rr.female, medal,
-                                   hair_style(rr.name, rr.female))
+                                   rr.style or hair_style(rr.name, rr.female), shoe=SHOES[rr.shoe])
             S.blit(pygame.transform.scale(im, (48, 96)), (x + 4, top - 36))
             self.draw_medal(S, x + 28, top - 50, medal, 6)
             self.txt(S, rr.name[:14], (x + 28, top + 92), self.f8, (20, 20, 20), center=True, shadow=False)
@@ -8393,7 +8562,8 @@ class Game(Render):
         S.fill((110, 70, 40), (80, 240, 480, 20))
         S.fill((90, 55, 30), (100, 260, 16, 80))
         S.fill((90, 55, 30), (524, 260, 16, 80))
-        im = make_front_runner(tuple(col["prim"]), tuple(col["sec"]), SKINS[1], HAIRS[0], c["gender"] == "F")
+        im = make_front_runner(tuple(col["prim"]), tuple(col["sec"]), SKINS[c["look"]["skin"]], HAIRS[c["look"]["hair"]],
+                              c["gender"] == "F", style=c["look"]["style"], shoe=SHOES[c["look"]["shoe"]])
         S.blit(pygame.transform.scale(im, (48, 96)), (UI_W // 2 - 24, 146))
         self.update_confetti(S, dt, UI_W)
         self.txt(S, "%s COMMITS TO %s!" % (c["name"].upper(), name.upper()), (UI_W // 2, 132), self.f16,

@@ -30,6 +30,10 @@ Pick these from the title screen. Nothing in them counts toward your career.
 - Some laptop keyboards can't register lots of keys held down at once, so a key may sometimes not register.
 - On Windows, tapping Shift five times fast can pop up Sticky Keys. Hold the kick instead of tapping it.
 
+## Make your runner
+
+When you start a career, pick your runner's skin tone, hair colour, hairstyle and shoe colour, and what kind of runner you are: Balanced, Kicker, Hill climber or Grinder. The type is locked for the career, but you can change your look any time with **L** on the season screen.
+
 ## Controls
 
 | Key | What it does |
@@ -41,6 +45,7 @@ Pick these from the title screen. Nothing in them counts toward your career.
 | N | ESPN News |
 | R | rankings |
 | B | record book |
+| L | your look (on the season screen) |
 | Q | quick-sim a race (in the race preview) |
 | P | pause |
 | Esc | back / save & quit |
