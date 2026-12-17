@@ -4986,6 +4986,71 @@ def injury_risk(f_after, c):
     return clamp((f_after - 60.0) * 0.015, 0.0, 0.6) * diff_rule(c, "risk")
 
 
+# ------------------------------------------------------------------ summer altitude camp
+# base values for a Normal high-school summer (home boost 2.5); a camp scales with the home boost
+CAMP_WEEKS = (("Big mileage", "Long runs and threshold work in thin air", dict(rating=1.3, endurance=1.5, fat=28)),
+              ("Steady week", "Solid miles, one workout", dict(rating=0.9, endurance=1.0, fat=18)),
+              ("Easy week", "Short runs, naps, eat well", dict(rating=0.4, fat=-10)))
+CAMP_LEN = 4                  # weeks at camp
+CAMP_ALT_FAT = 8              # extra fatigue in the first week while your body adapts to the thin air
+CAMP_START_FAT = 20.0         # every camp starts at this fatigue (travel and new surroundings, after a summer's rest)
+HOME_REF = 2.5                # the home boost the CAMP_WEEKS values are written for
+ALT_LEGS_MEETS = 2            # cross country races that get altitude legs after a full camp
+ALT_LEGS_BONUS = 0.01         # +1% race-day speed
+
+
+def new_summer(home):
+    """A summer waiting to be played: home = the Stay home boost."""
+    return dict(home=home, stage="choose", week=0, gain=0.0, endg=0.0, out=0, inj="", hurt=0, next=None)
+
+
+def camp_preview(choice, week, fat, endurance, home, c):
+    """What one camp week would do: fitness, endurance, fatigue after, and the injury risk of that fatigue."""
+    eff = CAMP_WEEKS[choice][2]
+    scale = home / HOME_REF
+    f2 = clamp(fat + eff["fat"] + (CAMP_ALT_FAT if week == 0 else 0) - WEEKLY_RECOVERY, 0.0, 100.0)
+    return dict(rating=eff["rating"] * scale,
+                endurance=stat_gain(eff["endurance"] * scale, endurance) if "endurance" in eff else 0.0,
+                fat=f2, risk=injury_risk(f2, c) if eff["fat"] > 0 else 0.0)
+
+
+def summer_boost(c):
+    """Today's summer boost (Stay home): smaller after a college year."""
+    return diff_rule(c, "col") if c.get("phase") == "COL" else diff_rule(c, "summer")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def fix_summer(s, c):
+    """A summer from a save, repaired field by field (None if it isn't a summer at all)."""
+    if not isinstance(s, dict):
+        return None
+    out = new_summer(float(s["home"]) if _num(s.get("home")) and s["home"] >= 0 else summer_boost(c))
+    if s.get("stage") in ("choose", "camp", "done"):
+        out["stage"] = s["stage"]
+    for k, hi in (("week", CAMP_LEN), ("hurt", CAMP_LEN), ("out", 3)):
+        v = s.get(k)
+        if _num(v) and v == int(v) and 0 <= v <= hi:
+            out[k] = int(v)
+    if out["stage"] == "camp" and out["week"] >= CAMP_LEN:
+        out["stage"] = "done"                   # all four weeks are done: no fifth week
+    for k in ("gain", "endg"):
+        if _num(s.get(k)):
+            out[k] = float(s[k])
+    if isinstance(s.get("inj"), str):
+        out["inj"] = s["inj"]
+    ph = c.get("phase")                         # the next year always comes from the career, never from the save
+    if ph == "COL":
+        out["next"] = ["col", c.get("col_year", 0) + 1]
+    elif ph == "HS" and c.get("year", 0) < 3:
+        out["next"] = ["hs", c.get("year", 0) + 1]
+    else:
+        out["next"] = ["col", 0]
+    return out
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -5113,6 +5178,14 @@ class Game(Render):
         if c.get("rtype") not in RTYPE_NAMES:
             c["rtype"] = "Balanced"
         c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
+        if "summer" in c:
+            s = fix_summer(c["summer"], c)
+            if s is None:
+                del c["summer"]
+            else:
+                c["summer"] = s
+        if c.get("resume") == "summer" and "summer" not in c:
+            c["summer"] = fix_summer({}, c)
         if c.get("resume") == "trackpick" and c.get("season") not in TRACK_SEASONS:
             c["season"] = "TRACK"          # saved at the HS event pick before college track existed
         if "rivals" not in c:
@@ -5304,6 +5377,7 @@ class Game(Render):
         c["fatigue"] = min(c.get("fatigue", 0.0), float(cap))
         c["injury"] = 0
         c["fresh"] = False
+        c["alt_legs"] = 0
 
     def add_fatigue(self, amount):
         c = self.C
@@ -5315,8 +5389,10 @@ class Game(Render):
         return 0.02 if m["kind"] in CHAMP_KINDS else 0.01
 
     def race_form(self, m):
-        """Race-day speed multiplier: fatigue slows you, a taper (recovery week first) speeds you up."""
-        return (1.0 - fatigue_penalty(self.C.get("fatigue", 0.0))) * (1.0 + self.taper_bonus(m))
+        """Race-day speed multiplier: fatigue slows you; a taper (recovery week first) and altitude legs
+        (first cross country races after a full altitude camp) speed you up."""
+        alt = ALT_LEGS_BONUS if self.C.get("alt_legs", 0) > 0 and not self.is_track() else 0.0
+        return (1.0 - fatigue_penalty(self.C.get("fatigue", 0.0))) * (1.0 + self.taper_bonus(m)) * (1.0 + alt)
 
     def race_stats(self, m):
         c = self.C
@@ -5430,7 +5506,8 @@ class Game(Render):
             "- High fatigue = slower races, smaller gains, and a real injury risk (missed meets).",
             "- Races build fitness too. Stats gain less as they climb. Recovery week before a championship = taper (+2%).",
             "SEASONS",
-            "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year.",
+            "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year."
+            " Summer: home or altitude camp.",
             "- R rankings, N ESPN NEWS (every week's rankings), O offers, L your look. Q in a race preview = quick-sim.",
             "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
             "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
@@ -6559,6 +6636,9 @@ class Game(Render):
     # ============================================================ SEASON STARTS
     def start_hs_year(self, y):
         c = self.C
+        if c.get("summer"):
+            self.open_summer(["hs", y])
+            return
         c["year"] = y
         c["phase"] = "HS"
         self.start_xc_season()
@@ -6652,6 +6732,9 @@ class Game(Render):
 
     def start_college_year(self, cy):
         c = self.C
+        if c.get("summer"):
+            self.open_summer(["col", cy])
+            return
         c["phase"] = "COL"
         c["col_year"] = cy
         if not c.get("rivals"):
@@ -6665,6 +6748,174 @@ class Game(Render):
         c["resume"] = "hub"
         self.save()
         self.goto("yearintro")
+
+    # ============================================================ SUMMER (stay home or altitude camp)
+    def open_summer(self, nxt):
+        """The year is over: play the summer before starting nxt (["hs", year] or ["col", college year])."""
+        c = self.C
+        c["summer"]["next"] = list(nxt)
+        c["resume"] = "summer"
+        self.save()
+        self.goto("summer")
+
+    def summer_home(self):
+        c = self.C
+        c["rating"] += c["summer"]["home"]
+        self.finish_summer()
+
+    def summer_camp(self):
+        """Off to altitude: four weeks, always starting from the same fatigue so every camp plays the same."""
+        c = self.C
+        s = c["summer"]
+        s["stage"] = "camp"
+        s["week"] = 0
+        c["fatigue"] = CAMP_START_FAT
+        self.save()
+
+    def camp_pick(self, i):
+        """Train one camp week with workload i. The injury roll happens here and is saved at once."""
+        c = self.C
+        s = c["summer"]
+        p = camp_preview(i, s["week"], c.get("fatigue", 0.0), c["endurance"], s["home"], c)
+        if random.random() < p["risk"]:
+            s["out"] = random.choice([1, 2])
+            s["inj"] = random.choice(INJURIES)
+            s["hurt"] = s["week"] + 1                 # that week's work is lost
+            s["stage"] = "done"
+        else:
+            c["rating"] += p["rating"]
+            c["endurance"] = min(100.0, round(c["endurance"] + p["endurance"], 1))
+            c["fatigue"] = round(p["fat"], 1)
+            s["gain"] += p["rating"]
+            s["endg"] += p["endurance"]
+            s["week"] += 1
+            if s["week"] >= CAMP_LEN:
+                s["stage"] = "done"
+        self.save()
+
+    def finish_summer(self):
+        """Summer over: start the next year as usual, then bring the camp's outcome into it."""
+        c = self.C
+        s = c.pop("summer")
+        kind, n = s["next"]
+        if kind == "hs":
+            self.start_hs_year(n)
+        else:
+            self.start_college_year(n)
+        if s["hurt"]:
+            c["injury"] = s["out"]                    # after the season break, which heals injuries
+        elif s["stage"] == "done" and s["week"] >= CAMP_LEN:
+            c["alt_legs"] = ALT_LEGS_MEETS
+        self.save()
+
+    def summer_title(self, s):
+        kind, n = s["next"]
+        if kind == "hs":
+            return "SUMMER - BEFORE YOUR %s YEAR" % YEAR_NAME.get(n, "NEXT")
+        return "SUMMER - BEFORE COLLEGE" if n == 0 else "SUMMER - BEFORE COLLEGE YEAR %d" % (n + 1)
+
+    def draw_mountains(self, S):
+        """Summer at altitude: two mountain ranges with snow on the high peaks (fixed shapes, no randomness)."""
+        far = [(0, 310), (60, 284), (120, 300), (190, 270), (262, 296), (330, 280), (400, 302), (470, 270),
+               (540, 292), (600, 280), (640, 290)]
+        near = [(0, 336), (80, 312), (150, 330), (232, 306), (320, 334), (410, 310), (500, 332), (580, 314),
+                (640, 326)]
+        pygame.draw.polygon(S, (78, 96, 136), far + [(UI_W, UI_H), (0, UI_H)])
+        for x, y in far:
+            if y < 282:
+                pygame.draw.polygon(S, (236, 240, 248), [(x, y), (x - 9, y + 9), (x + 9, y + 9)])
+        pygame.draw.polygon(S, (44, 64, 72), near + [(UI_W, UI_H), (0, UI_H)])
+
+    def st_summer(self, dt, events):
+        keys = self.keys_down(events)
+        c = self.C
+        s = c.get("summer")
+        if not s:
+            self.goto("hub")
+            return
+        S = self.ui
+        self.bg_ui(S, (52, 100, 164), (160, 196, 226))
+        self.draw_mountains(S)
+        home = s["home"]
+        if s["stage"] == "choose":
+            self.title_bar(S, self.summer_title(s))
+            self.sel = min(self.sel, 1)
+            rows = [("STAY HOME", ["Summer miles with your team."],
+                     "Fitness +%.1f   No injury risk" % home, (170, 240, 170)),
+                    ("ALTITUDE CAMP", ["4 weeks at 7,000 ft.",
+                                       "More fitness than home if you handle the workload, injury if you don't."],
+                     "You pick each week's workload and see the injury risk first.", (255, 210, 90))]
+            for i, (name, desc, line, col) in enumerate(rows):
+                y = 70 + i * 86
+                on = i == self.sel
+                self.panel(S, (90, y, 460, 74), (40, 50, 80) if on else (22, 26, 44),
+                           (255, 220, 0) if on else (90, 90, 120))
+                self.txt(S, name, (104, y + 6), self.f16, (255, 220, 0) if on else (240, 240, 240))
+                for k, d in enumerate(desc):
+                    self.txt(S, d, (104, y + 27 + k * 12), self.f8, (180, 220, 255))
+                self.txt(S, line, (104, y + 56), self.f8, col)
+            self.txt(S, "UP/DOWN choose   ENTER go", (UI_W // 2, UI_H - 20), self.f12, center=True)
+            self.present(S)
+            if self.menu_nav(keys, 2):
+                if self.sel == 0:
+                    self.summer_home()
+                else:
+                    self.summer_camp()
+                    self.sel = 0
+            return
+        if s["stage"] == "camp":
+            wk = s["week"]
+            self.title_bar(S, "ALTITUDE CAMP - WEEK %d OF %d" % (wk + 1, CAMP_LEN))
+            note = ("First week at altitude: +%d fatigue while your body adapts." % CAMP_ALT_FAT if wk == 0
+                    else "A week that ends above 60 fatigue risks an injury.")
+            self.txt(S, note, (UI_W // 2, 42), self.f10, center=True)
+            F = c.get("fatigue", 0.0)
+            self.draw_fatigue(S, 220, 58, 120)
+            self.txt(S, "%d" % F, (418, 57), self.f8, self.fatigue_col(F))
+            self.sel = min(self.sel, len(CAMP_WEEKS) - 1)
+            for i, (name, desc, eff) in enumerate(CAMP_WEEKS):
+                y = 74 + i * 56
+                on = i == self.sel
+                p = camp_preview(i, wk, F, c["endurance"], home, c)
+                self.panel(S, (90, y, 460, 50), (40, 50, 80) if on else (22, 26, 44),
+                           (255, 220, 0) if on else (90, 90, 120))
+                self.txt(S, name, (104, y + 4), self.f16, (255, 220, 0) if on else (240, 240, 240))
+                self.txt(S, desc, (104, y + 22), self.f8, (180, 220, 255))
+                line = "Fitness +%.1f" % p["rating"]
+                if p["endurance"] > 0:
+                    line += "  endurance +%.1f" % p["endurance"]
+                line += "   Fatigue %d -> %d" % (F, p["fat"])
+                if eff["fat"] > 0:
+                    line += "   Injury risk %d%%" % round(p["risk"] * 100)
+                self.txt(S, line, (104, y + 35), self.f8, (255, 120, 100) if p["risk"] >= 0.15 else
+                         (255, 210, 90) if p["risk"] > 0 else (170, 240, 170))
+            self.panel(S, (150, 240, 340, 22), (22, 26, 44), (90, 90, 120))
+            self.txt(S, "Camp so far: +%.1f fitness   (staying home: +%.1f)" % (s["gain"], home), (UI_W // 2, 246),
+                     self.f10, center=True)
+            self.txt(S, "UP/DOWN choose   ENTER train", (UI_W // 2, UI_H - 20), self.f12, center=True)
+            self.present(S)
+            if self.menu_nav(keys, len(CAMP_WEEKS)):
+                self.camp_pick(self.sel)
+            return
+        # done: the camp's result
+        self.title_bar(S, "ALTITUDE CAMP")
+        self.panel(S, (70, 70, 500, 130), (22, 26, 44), (255, 196, 0))
+        if s["hurt"]:
+            self.txt(S, "INJURED AT CAMP", (UI_W // 2, 84), self.f24, (255, 110, 90), center=True)
+            lines = ["%s in week %d." % (s["inj"][:1].upper() + s["inj"][1:], s["hurt"]),
+                     "You keep +%.1f fitness but miss your first %d meet%s." % (
+                         s["gain"], s["out"], "" if s["out"] == 1 else "s")]
+        else:
+            self.txt(S, "CAMP COMPLETE", (UI_W // 2, 84), self.f24, (120, 255, 140), center=True)
+            lines = ["+%.1f fitness, +%.1f endurance   (staying home: +%.1f)" % (s["gain"], s["endg"], home),
+                     "Altitude legs: +%d%% in your first %d cross country meets." % (
+                         round(ALT_LEGS_BONUS * 100), ALT_LEGS_MEETS)]
+        for k, l in enumerate(lines):
+            self.txt(S, l, (UI_W // 2, 130 + k * 22), self.f12, center=True)
+        self.txt(S, "ENTER - start the season", (UI_W // 2, UI_H - 20), self.f12, center=True)
+        self.present(S)
+        if pygame.K_RETURN in keys or pygame.K_SPACE in keys:
+            self.finish_summer()
 
     # ============================================================ YEAR INTRO / END
     def st_yearintro(self, dt, events):
@@ -6734,7 +6985,7 @@ class Game(Render):
         self.sync_player()
         self.signings = self.world.end_year(rng)
         self.refresh_rivals()
-        c["rating"] += diff_rule(c, "summer")
+        c["summer"] = new_summer(diff_rule(c, "summer"))     # played on the SUMMER screen
         self.refresh_offers()
         if senior:
             c["phase"] = "HSDONE"
@@ -7380,6 +7631,8 @@ class Game(Render):
         tb = self.taper_bonus(m)
         if tb:
             bits.append("taper +%d%%" % round(tb * 100))
+        if c.get("alt_legs", 0) > 0 and not self.is_track():
+            bits.append("altitude +%d%%" % round(ALT_LEGS_BONUS * 100))
         e0 = self.pv_stats.get("energy0", 100.0)
         if e0 < 99.5:
             bits.append("legs %d%% (raced earlier today)" % round(e0))
@@ -7515,6 +7768,7 @@ class Game(Render):
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, dist=race.dist)
         c["fresh"] = False
+        c["alt_legs"] = max(0, c.get("alt_legs", 0) - 1)
         used = race.energy_used()
         delta = p.perf - c["rating"]
         gain = race_gain(used, delta)
@@ -8664,14 +8918,15 @@ class Game(Render):
         self.sync_player()
         self.signings = self.world.end_year(random.Random())
         self.refresh_rivals()
-        c["rating"] += diff_rule(c, "col")
         if c["col_year"] >= 3:
+            c["rating"] += diff_rule(c, "col")
             c["phase"] = "DONE"
             c["resume"] = "summary"
             self.save()
             self.goto("summary")
         else:
             c["phase"] = "COL"
+            c["summer"] = new_summer(diff_rule(c, "col"))     # played on the SUMMER screen
             self.save()
             self.start_college_year(c["col_year"] + 1)
 

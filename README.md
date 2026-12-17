@@ -34,6 +34,10 @@ Pick these from the title screen. Nothing in them counts toward your career.
 
 When you start a career, pick your runner's skin tone, hair colour, hairstyle and shoe colour, and what kind of runner you are: Balanced, Kicker, Hill climber or Grinder. The type is locked for the career, but you can change your look any time with **L** on the season screen.
 
+## Summer altitude camp
+
+Every summer you choose: **stay home** for a safe fitness boost, or go to **altitude camp** for four weeks. At camp you pick each week's workload (big mileage, a steady week or an easy week) and see your fatigue and the injury risk before you choose. Handle the workload and you come back fitter than staying home would make you, with "altitude legs" (+1% in your first two cross country races). Push too hard and you get hurt: the camp ends and you miss the first meets of the season.
+
 ## Controls
 
 | Key | What it does |
