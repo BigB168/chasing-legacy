@@ -38,6 +38,10 @@ When you start a career, pick your runner's skin tone, hair colour, hairstyle an
 
 Every summer you choose: **stay home** for a safe fitness boost, or go to **altitude camp** for four weeks. At camp you pick each week's workload (big mileage, a steady week or an easy week) and see your fatigue and the injury risk before you choose. Handle the workload and you come back fitter than staying home would make you, with "altitude legs" (+1% in your first two cross country races). Push too hard and you get hurt: the camp ends and you miss the first meets of the season.
 
+## A sharper race
+
+The race screen is drawn at twice the detail it was: runners with shading, bib numbers and a real running stride; fists that swing with your arms; textured grass and paths with pebbles, footprints and puddles that show the sky; trees that turn from green to gold to bare across September, October and November; tents, fences and a finish chute along the course; and stadiums with rows of seats, aisles, railings and field-event gear on the infield. It runs as fast as before, in the browser too.
+
 ## Controls
 
 | Key | What it does |

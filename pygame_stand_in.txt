@@ -29,7 +29,7 @@ del _c
 _make, _main, _free, _fill, _mult = _PG.make, _PG.main, _PG.free, _PG.fill, _PG.mult
 _blit, _scale, _copy, _clip, _alpha = _PG.blit, _PG.scale, _PG.copy, _PG.clip, _PG.alpha
 _rect, _circle, _poly, _line, _ellipse = _PG.rect, _PG.circle, _PG.poly, _PG.line, _PG.ellipse
-_text, _measure, _view = _PG.text, _PG.measure, _PG.view
+_text, _measure, _view, _sized = _PG.text, _PG.measure, _PG.view, _PG.sized
 _events, _held, _mods = _PG.events, _PG.held, _PG.mods
 
 
@@ -222,8 +222,11 @@ class transform:
     @staticmethod
     def scale(src, size, dest=None):
         w, h = max(0, int(size[0])), max(0, int(size[1]))
-        if dest is None:
-            dest = Surface((w, h), SRCALPHA if src._alpha else 0)
+        if dest is None:            # drawn from src until something draws into it (no new canvas per resize)
+            s = Surface.__new__(Surface)
+            s._w, s._h, s._alpha, s._owned = w, h, src._alpha, True
+            s._sid = _sized(src._sid, w, h, 1 if src._alpha else 0)
+            return s
         _scale(src._sid, dest._sid, w, h)
         return dest
 

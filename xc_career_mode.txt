@@ -1137,7 +1137,9 @@ def transfer_offers(c, rng):
 # =====================================================================
 #                             ENGINE
 # =====================================================================
-LOW_W, LOW_H = 320, 180
+LOW_W, LOW_H = 640, 360
+BIG = 8000         # off-screen clamp for projected race coordinates
+RS = 2               # race pixels per pixel of the old 320x180 race: hand-placed race sizes are written as n * RS
 UI_W, UI_H = 640, 360
 WIN_W, WIN_H = 1280, 720
 FPS = 60
@@ -1145,8 +1147,8 @@ SEG = 4.0
 OFF = 25
 DRAW = 150
 CAM_H = 1.7
-FOCAL = 150.0
-HORIZON = 70
+FOCAL = 300.0
+HORIZON = 140
 KAPPA = 0.1          # physical curvature per unit of visual curve (1/m)
 HEAD_K = 0.4         # heading change (rad) per unit curve per segment
 
@@ -1301,6 +1303,7 @@ class Course:
         for i in range(n):
             self.y[i + 1] = self.y[i] + self.grade[i] * SEG
         self.decals = self.make_decals()
+        self.props = self.make_props()
         # heading & route map
         self.head = [0.0] * n
         self.mx = [0.0] * n
@@ -1423,20 +1426,97 @@ class Course:
         self.arch_at[OFF + int(dist / SEG)] = ("FINISH", (20, 20, 20))
 
     def make_decals(self):
-        """Per-segment ground marks (kind, u across the path in [-0.9, 0.9], var): mud on mud segments,
-        fallen leaves on XC courses outside snow and desert. Its own generator: the course stays as it was."""
+        """Per-segment ground marks (kind, u, var). On the path (|u| <= 0.9): mud on mud segments, fallen leaves on
+        XC courses outside snow and desert, and on XC pebbles, dry cracks, shoe prints and spike marks. In the grass
+        beside the path (1 < |u|): tufts, clover and flowers. On the track, grain specks between the lane lines.
+        Its own generator: the course stays as it was."""
         rng = random.Random(stable_hash("%s|%d" % (self.venue, self.dist)))
-        leaves = not self.track and self.wx["kind"] != "snow" and self.style != "desert"
+        kind = self.wx["kind"]
+        xc = not self.track
+        leaves = xc and kind != "snow" and self.style != "desert"
+        green = xc and kind != "snow"
+        lush = green and self.style != "desert"
+        dry = kind not in ("rain", "storm", "snow")
+        crack_p = 0.25 if (self.style == "desert" or kind == "hot") else 0.06
         out = []
         for i in range(self.n):
             ds = []
-            if self.terr[i] == "mud":
-                for _ in range(rng.randint(1, 2)):
-                    ds.append(("mud", round(rng.uniform(-0.9, 0.9), 3), rng.randrange(8)))
+            t = self.terr[i]
+
+            def path(k, many=1):
+                for _ in range(many):
+                    ds.append((k, round(rng.uniform(-0.9, 0.9), 3), rng.randrange(8)))
+
+            def verge(k):
+                ds.append((k, round(rng.choice((-1, 1)) * rng.uniform(1.15, 2.4), 3), rng.randrange(8)))
+            if self.track:                              # grain on the track: short specks between the lane lines
+                if rng.random() < 0.8:
+                    lane = rng.randrange(8)
+                    ds.append(("grain", round(-1 + (lane + rng.uniform(0.2, 0.8)) / 4, 3), rng.randrange(8)))
+                out.append(ds)
+                continue
+            if t == "mud":
+                path("mud", rng.randint(1, 2))
             if leaves and rng.random() < 0.4:
-                for _ in range(rng.randint(1, 3)):
-                    ds.append(("leaf", round(rng.uniform(-0.9, 0.9), 3), rng.randrange(8)))
+                path("leaf", rng.randint(1, 3))
+            if xc:
+                if t in ("dirt", "gravel", "mud") and rng.random() < 0.5:
+                    path("pebble", rng.randint(2, 3) if t == "gravel" else 1)
+                if t == "dirt" and dry and rng.random() < crack_p:
+                    path("crack")
+                if t in ("dirt", "mud", "snow", "grass") and rng.random() < 0.35:
+                    path("print")
+                if t in ("grass", "dirt") and rng.random() < 0.2:
+                    path("spike")
+            if green and rng.random() < 0.6:
+                verge("tuft")
+            if lush and rng.random() < 0.15:
+                verge("clover")
+            if lush and rng.random() < 0.08:
+                verge("flower")
             out.append(ds)
+        return out
+
+    def make_props(self):
+        """Roadside props per segment (kind, side, off, var), from their own generator so the course stays as it
+        was: bushes, rocks, logs and fence runs along an XC course; team tents near the start and the finish; a
+        marker at each whole mile; a fenced chute on both sides of the last 60 m. None on the track."""
+        out = [[] for _ in range(self.n)]
+        if self.track:                  # high jump, shot put and pole vault on the infield side of the straights
+            phase = int(self.dist / SEG) % 100
+            for i in range(self.n):
+                for kind, k, off in INFIELD:
+                    if (i - OFF - phase) % 100 == k:
+                        out[i].append((kind, -1, off, 0))
+            return out
+        rng = random.Random(stable_hash("props|%s|%d" % (self.venue, self.dist)))
+        desert = self.style == "desert" or self.bg == "desert"
+        rocky = desert or self.bg == "mountain"
+        run, run_side, run_off = 0, 1, 3.0
+        for i in range(self.n):
+            m = (i - OFF) * SEG
+            if m < 0 or m > self.dist:
+                continue
+            ps = out[i]
+            if m >= self.dist - 60:
+                ps.append(("chute", -1, 0.15, i % 4))
+                ps.append(("chute", 1, 0.15, (i + 1) % 4))
+                continue
+            if (m <= 250 or m >= self.dist - 400) and rng.random() < 0.3:
+                ps.append(("tent", rng.choice((-1, 1)), rng.uniform(4.0, 9.0), rng.randrange(64)))
+            if run > 0:
+                ps.append(("fence", run_side, run_off, 0))
+                run -= 1
+            elif rng.random() < 0.012:
+                run, run_side, run_off = rng.randint(3, 7), rng.choice((-1, 1)), rng.uniform(2.0, 5.0)
+            if rng.random() < (0.05 if desert else 0.1):
+                ps.append(("bush", rng.choice((-1, 1)), rng.uniform(0.6, 6.0), rng.randrange(8)))
+            if rng.random() < (0.1 if rocky else 0.05):
+                ps.append(("rock", rng.choice((-1, 1)), rng.uniform(0.5, 8.0), rng.randrange(6)))
+            if not desert and rng.random() < 0.03:
+                ps.append(("log", rng.choice((-1, 1)), rng.uniform(1.0, 6.0), rng.randrange(4)))
+        for k in range(1, int(self.dist // MILE) + 1):
+            out[OFF + int(k * MILE / SEG)].append(("mile", 1, 0.6, k))
         return out
 
     def clampi(self, i):
@@ -2533,13 +2613,29 @@ def team_scores(order):
 #                         PIXEL ART (procedural)
 # =====================================================================
 RUN_FRAMES = 8           # poses through one stride
-LOD_PX = 24              # runners drawn shorter than this use the simple 12x24 sprite
-RUN_CACHE_MAX = 6000     # runner sprites kept; past this the older races' sprites are dropped
-STAND_FRAME = 0          # both feet down
+STAND_FRAME = RUN_FRAMES # the start-line stance, both feet down (no stride pose has both feet down)
+RUN_SIZE = {"small": (12, 24), "mid": (24, 48), "big": (48, 96)}
+LOD_PX = 48              # runners drawn this tall or taller use the 48x96 sprite
+LOD_SMALL_PX = 24        # shorter than this: the 12x24 sprite; in between: 24x48
+RUN_CACHE_MAX = 6000     # runner sprites kept; past this (or RUN_CACHE_PX) the older races' sprites are dropped
+RUN_CACHE_PX = 9500000   # runner sprite pixels kept, about 38 MB
+SCALED_CACHE_PX = 16000000   # scaled-copy pixels kept, about 64 MB
+BIB_DIGIT_PX = 96        # bib numbers are drawn on runners at least this tall
 HAIR_STYLES_M = ("short", "buzz", "curly")
 HAIR_STYLES_F = ("ponytail", "bun")
 SOCK_COL = (240, 240, 240)
+SOCK_SH = (196, 198, 206)
 SOLE_COL = (40, 40, 46)
+SOLE_HI = (78, 78, 88)
+BIB_COL = (246, 246, 238)
+BIB_SHADE = (204, 204, 196)
+BIB_INK = (26, 26, 34)
+PIN_COL = (150, 150, 158)
+OUTLINE_COL = (16, 12, 22)
+BIB_AT = (18, 35, 12)    # bib digits on the 48x96 runner: left edge, top row at rest, bib width
+DARK_G, DEEP_G = 192, 144    # grey levels of the dark and deepest tones in a runner's colour masks
+TONE_G = {"L": 255, "B": 255, "D": DARK_G, "X": DEEP_G}
+LIGHT_F = {"skin": 1.12, "hair": 1.35, "prim": 1.25, "sec": 1.2, "shoe": 1.3}   # highlight = shade(colour, f)
 
 
 def shadow_kind(wk):
@@ -2617,183 +2713,532 @@ def title_offsets(t):
     return [int(t * v) % 640 for v in TITLE_HILL_SPEEDS]
 
 
-LEG_LIFT = (0.0, 0.5, 1.0, 0.75, 0.25, 0.0, 0.0, 0.0)   # toe-off, heel kick, swing through, plant
+RUN_BOB = (0, 1, 0, -1, 0, 1, 0, -1, 0)      # body height per pose (+1 = lower): low in mid-stance, high in flight
 
 
-def leg_lift(frame, side):
-    """0 = foot on the ground .. 1 = heel kicked up behind; side -1 left, +1 right (half a stride later)."""
-    return LEG_LIFT[(frame + (0 if side < 0 else RUN_FRAMES // 2)) % RUN_FRAMES]
+def leg_phase(frame, side):
+    """Where one leg is in its stride (0 = foot lands .. 7 = about to land); the right leg is half a stride later."""
+    return (frame + (0 if side < 0 else RUN_FRAMES // 2)) % RUN_FRAMES
 
 
 def arm_swing(frame, side):
-    """+1 = arm swung back (elbow up behind the runner), -1 = swung forward; opposite to the same-side leg."""
-    return -math.sin(2 * math.pi * (frame / RUN_FRAMES + (0.0 if side < 0 else 0.5)))
+    """+1 = arm swung back (elbow up behind the runner), -1 = swung forward; back while the same-side foot is ahead."""
+    return math.cos(2 * math.pi * (leg_phase(frame, side) - 7.5) / RUN_FRAMES)
 
 
-def paint_hair(R, style, hair, skin, frame, y0, sec):
-    """Back of the head (x 8..15, y0..y0+7) in one of the hair styles."""
-    hl, hd, sd = shade(hair, 1.35), shade(hair, 0.7), shade(skin, 0.75)
-    R(skin, 7, y0 + 3, 1, 2)                       # ears
-    R(skin, 16, y0 + 3, 1, 2)
+def run_pose(frame):
+    """Which drawn pose a frame shows: a stride pose, or the start-line stance."""
+    return STAND_FRAME if frame == STAND_FRAME else frame % RUN_FRAMES
+
+
+def tone(c, g):
+    """Colour c at grey level g, exactly as a grey mask tinted by c comes out (255 = c itself)."""
+    return tuple((g * v + 255) >> 8 for v in c[:3])
+
+
+def runner_level(h_px):
+    """Which runner sprite a runner drawn h_px tall uses: 'small' 12x24, 'mid' 24x48 or 'big' 48x96."""
+    return "small" if h_px < LOD_SMALL_PX else "mid" if h_px < LOD_PX else "big"
+
+
+class _Grid:
+    """A sprite being drawn as labels: (layer, tone) for team, skin, hair and shoe colours, ('fix', rgb) otherwise."""
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.g = [[None] * w for _ in range(h)]
+
+    def R(self, lab, x, y, w=1, h=1):
+        for yy in range(max(0, y), min(self.h, y + h)):
+            row = self.g[yy]
+            for xx in range(max(0, x), min(self.w, x + w)):
+                row[xx] = lab
+
+    def on(self, layer, lab, x, y, w=1, h=1):
+        """Paint only over what is already that layer (a stripe that stays on the singlet)."""
+        for yy in range(max(0, y), min(self.h, y + h)):
+            row = self.g[yy]
+            for xx in range(max(0, x), min(self.w, x + w)):
+                if row[xx] is not None and row[xx][0] == layer:
+                    row[xx] = lab
+
+    def span(self, layer, y, x0, x1, light=1, dark=1, deep=0):
+        """One row x0..x1 of a rounded part lit from the upper left: light left edge, dark right edge."""
+        if x1 < x0:
+            return
+        self.R((layer, "B"), x0, y, x1 - x0 + 1)
+        if dark:
+            self.R((layer, "D"), x1 - dark + 1, y, dark)
+        if deep:
+            self.R((layer, "X"), x1 - deep + 1, y, deep)
+        if light:
+            self.R((layer, "L"), x0, y, light)
+
+
+# ---- the 48x96 runner, seen from behind
+LEG_PHASES = {   # knee row, calf end row, foot, foot top row, step toward the middle, planted on the ground
+    0: (73, 88, "plant", 89, 0, True), 1: (73, 88, "plant", 89, 0, True), 2: (74, 84, "toe", 85, 1, True),
+    3: (69, 72, "sole", 70, 1, False), 4: (68, 68, "sole", 58, 1, False), 5: (63, 70, "heel", 71, 1, False),
+    6: (67, 80, "heel", 81, 0, False), 7: (70, 85, "heel", 86, 0, False)}
+
+
+def _big_foot(P, kind, c, y0):
+    S = ("fix", SOCK_COL)
+    if kind == "sole":                   # heel kicked up: the bottom of the shoe faces the camera
+        P.R(S, c - 1, y0 - 2, 3, 2)
+        P.span("shoe", y0, c - 2, c + 2)
+        P.R(("fix", SOLE_COL), c - 2, y0 + 1, 5, 5)
+        P.R(("shoe", "L"), c - 2, y0 + 1, 1, 5)
+        P.R(("shoe", "D"), c + 2, y0 + 1, 1, 5)
+        for k in range(3):
+            P.R(("fix", SOLE_HI), c - 1 + k % 2, y0 + 2 + k * 1, 2 - k % 2, 1)
+        P.span("shoe", y0 + 6, c - 1, c + 1)
+        return
+    if kind == "plant":
+        P.R(S, c - 1, y0 - 3, 3, 3)
+        P.R(("fix", SOCK_SH), c + 1, y0 - 3, 1, 3)
+        P.R(("shoe", "D"), c - 2, y0, 5, 1)                  # collar
+        P.span("shoe", y0 + 1, c - 2, c + 2)
+        P.span("shoe", y0 + 2, c - 2, c + 2)
+        P.R(("shoe", "L"), c - 2, y0 + 3, 5, 1)              # midsole
+        P.R(("fix", SOLE_COL), c - 2, y0 + 4, 5, 2)
+        return
+    if kind == "toe":                    # pushing off: heel up, the back of the sole shows
+        P.R(S, c - 1, y0 - 3, 3, 3)
+        P.R(("fix", SOCK_SH), c + 1, y0 - 3, 1, 3)
+        P.R(("shoe", "D"), c - 2, y0, 5, 1)
+        P.span("shoe", y0 + 1, c - 2, c + 2)
+        P.R(("shoe", "L"), c - 2, y0 + 2, 5, 1)
+        P.R(("fix", SOLE_COL), c - 2, y0 + 3, 5, 3)
+        P.R(("fix", SOLE_HI), c - 1, y0 + 4, 3, 1)
+        return
+    P.R(S, c - 1, y0 - 2, 3, 2)          # heel: the foot in the air, coming through
+    P.R(("shoe", "D"), c - 2, y0, 5, 1)
+    P.span("shoe", y0 + 1, c - 2, c + 2)
+    P.span("shoe", y0 + 2, c - 2, c + 2)
+    P.R(("shoe", "L"), c - 2, y0 + 3, 5, 1)
+    P.R(("fix", SOLE_COL), c - 2, y0 + 4, 5, 1)
+
+
+def _big_leg(P, s, ph, by, stand):
+    knee, cend, kind, ftop, inw, ground = LEG_PHASES[ph]
+    c = (19 if s < 0 else 28) + (inw if s < 0 else -inw) + ((-1 if s < 0 else 1) if stand else 0)
+    knee += by
+    if not ground:
+        cend, ftop = cend + by, ftop + by
+    dark = 1 if s < 0 else 2             # the right leg is on the shadow side
+    for y in range(52 + by, knee + 1):   # thigh, from inside the shorts down to the knee
+        half = 3 if y < knee - 5 else 2
+        P.span("skin", y, c - half, c + half, dark=dark)
+    if cend - knee >= 10:
+        P.R(("skin", "D"), c - 1, knee, 3, 1)        # back of the knee
+    n = cend - knee
+    for y in range(knee + 1, cend + 1):
+        k = y - knee
+        if n >= 10:
+            half = 2 if k <= 1 else 3 if k <= 7 else 2 if y < cend - 3 else 1
+            x0, x1 = c - half, c + half
+            if 2 <= k <= 7:              # the inner calf bulges toward the middle
+                x0, x1 = (x0 + 1, x1 + 1) if s < 0 else (x0 - 1, x1 - 1)
+        else:
+            x0, x1 = c - 3, c + 3
+        P.span("skin", y, x0, x1, dark=dark)
+        if n >= 10 and 2 <= k <= 4:
+            P.R(("skin", "L"), x0 + 1, y, 1, 1)      # calf muscle catching the light
+    _big_foot(P, kind, c, ftop)
+
+
+def _big_arm(P, s, p, oy):
+    sx = 13 if s < 0 else 34             # middle of the shoulder cap
+    top = 20 + oy
+    a = abs(p)
+    ey = 35 - int(round(4 * a)) + oy     # the elbow rides higher at both ends of the swing
+    ex = sx + s * (1 + int(round(2 * p))) if p > 0 else sx - s * int(round(a))
+    dark = 1 if s < 0 else 2
+    for y in range(top, ey + 1):
+        t = (y - top) / float(max(1, ey - top))
+        cx = int(round(sx + (ex - sx) * t))
+        if y < top + 5:                  # deltoid
+            P.span("skin", y, cx - 2, cx + 2, light=2 if s < 0 and y < top + 2 else 1, dark=dark)
+        else:
+            P.span("skin", y, cx - 2, cx + 1, dark=dark)
+    P.R(("skin", "X" if s > 0 else "D"), ex - 1, ey, 2, 1)       # point of the elbow
+    if p > 0.3:                          # swung back: forearm runs forward, fist by the hip
+        for k in range(1, 5):
+            cx = int(round(ex - s * k * 0.75))
+            P.span("skin", ey + k, cx - 1, cx + 1, dark=dark)
+        fx = ex - s * 3
+        P.span("skin", ey + 5, fx - 2, fx + 1, dark=dark)
+        P.span("skin", ey + 6, fx - 2, fx + 1, dark=dark)
+        P.R(("skin", "D"), fx - 2, ey + 7, 4, 1)
+
+
+def _big_torso(P, oy):
+    for y, x0, x1 in ((17, 19, 28), (18, 17, 30), (19, 15, 32), (20, 14, 33)):      # trapezius
+        P.span("skin", y + oy, x0, x1, dark=2)
+    for y in range(21, 27):                                                         # shoulder blades
+        d = max(0, y - 24)
+        P.span("skin", y + oy, 13 + d, 34 - d, dark=2)
+    P.R(("skin", "L"), 15, 21 + oy, 3, 1)
+    P.R(("skin", "L"), 14, 22 + oy, 2, 2)
+    rows = [(18, 20, 27), (19, 19, 28), (20, 19, 28), (21, 19, 28), (22, 19, 28), (23, 18, 29), (24, 17, 30),
+            (25, 16, 31), (26, 15, 32)]
+    rows += [(y, 14, 33) for y in range(27, 34)] + [(y, 15, 32) for y in range(34, 41)]
+    rows += [(y, 16, 31) for y in range(41, 47)] + [(47, 15, 32)]
+    for y, x0, x1 in rows:                                                          # racerback singlet
+        full = y >= 27
+        P.span("prim", y + oy, x0, x1, light=2 if full else 1, dark=2, deep=1 if full else 0)
+        if not full:
+            P.R(("sec", "B"), x0, y + oy)                                           # armhole trim
+            P.R(("sec", "D"), x1, y + oy)
+    P.R(("sec", "B"), 20, 18 + oy, 8, 1)                                            # neckline trim
+    P.R(("prim", "D"), 23, 19 + oy, 2, 8)                                           # down the spine
+    for k in range(20):                                                             # sash, upper left to lower right
+        P.on("prim", ("sec", "L" if k < 6 else "B"), 14 + k, 27 + k + oy, 2, 1)
+        P.on("prim", ("sec", "D"), 14 + k, 28 + k + oy, 2, 1)
+    for x, y in ((16, 43), (17, 44), (30, 44), (29, 45), (21, 46), (26, 46)):       # folds at the hem
+        P.R(("prim", "D"), x, y + oy)
+    P.R(("prim", "D"), 15, 47 + oy, 18, 1)
+    P.R(("fix", BIB_COL), 18, 31 + oy, 12, 9)                                       # bib
+    P.R(("sec", "B"), 19, 32 + oy, 10, 1)
+    P.R(("fix", BIB_SHADE), 29, 32 + oy, 1, 8)
+    P.R(("fix", BIB_SHADE), 19, 39 + oy, 11, 1)
+    for x, y in ((18, 31), (29, 31), (18, 39), (29, 39)):
+        P.R(("fix", PIN_COL), x, y + oy)
+
+
+def _big_shorts(P, oy):
+    for y in range(45, 57):
+        yy = y + oy
+        if y <= 52:
+            P.span("sec", yy, 15, 32, dark=2)
+        else:
+            P.span("sec", yy, 15, 23 if y < 55 else 22, dark=1)
+            P.span("sec", yy, 24 if y < 55 else 25, 32, light=0, dark=2)
+    P.R(("sec", "X"), 23, 48 + oy, 1, 6)                                            # seam
+    P.R(("sec", "D"), 17, 53 + oy, 5, 1)                                            # under the seat
+    P.R(("sec", "D"), 26, 53 + oy, 5, 1)
+    P.R(("sec", "D"), 15, 56 + oy, 8, 1)                                            # hem
+    P.R(("sec", "D"), 25, 56 + oy, 8, 1)
+    P.R(None, 15, 55 + oy, 1, 2)                                                    # side vents
+    P.R(None, 32, 55 + oy, 1, 2)
+
+
+def _big_head(P, style, pose, oy):
+    for y, x0, x1 in ((2, 21, 26), (3, 20, 27)) + tuple((y, 19, 28) for y in range(4, 12)) + ((12, 20, 27), (13, 21, 26)):
+        P.span("skin", y + oy, x0, x1, dark=2)
+    for y in range(13, 18):                                                         # neck
+        P.span("skin", y + oy, 21, 26, light=1, dark=2)
+    P.R(("skin", "D"), 23, 14 + oy, 1, 4)
+    P.R(("skin", "B"), 18, 7 + oy, 1, 4)                                            # ears
+    P.R(("skin", "L"), 18, 7 + oy, 1, 1)
+    P.R(("skin", "D"), 29, 7 + oy, 1, 4)
+    P.R(("skin", "X"), 29, 10 + oy, 1, 1)
+    H = lambda t, x, y, w=1, h=1: P.R(("hair", t), x, y + oy, w, h)
     if style == "buzz":
-        R(skin, 9, y0 + 6, 6, 2)
-        R(sd, 9, y0 + 7, 6, 1)
-        R(hair, 9, y0, 6, 1)
-        R(hair, 8, y0 + 1, 8, 5)
-        R(shade(hair, 1.15), 9, y0 + 5, 6, 1)        # short fade at the nape
-        R(hl, 10, y0 + 1, 2, 1)
-        R(hd, 14, y0 + 2, 1, 3)
+        for y, x0, x1 in [(2, 21, 26)] + [(y, 19, 28) for y in range(3, 9)]:
+            P.span("hair", y + oy, x0, x1, light=1, dark=1)
+        for x in range(19, 29, 2):
+            H("D", x, 9)
+        for x, y in ((21, 3), (22, 3), (23, 3), (20, 4), (21, 4)):
+            H("L", x, y)
+        for x, y in ((24, 5), (26, 4), (22, 6), (25, 7), (20, 7)):
+            H("D", x, y)
         return
     if style == "curly":
-        R(hair, 8, y0, 8, 8)
-        R(hair, 7, y0 + 1, 10, 5)
-        for x, y in ((7, 0), (9, -1), (12, -1), (16, 0), (6, 3), (17, 3), (8, 7), (15, 7)):
-            R(hair, x, y0 + y, 1, 1)
-        for x, y in ((9, 1), (12, 2), (10, 4), (14, 3), (8, 5), (13, 5)):
-            R(hl, x, y0 + y, 1, 1)
-        for x, y in ((11, 6), (15, 5), (9, 6)):
-            R(hd, x, y0 + y, 1, 1)
+        for y, x0, x1 in [(1, 21, 26), (2, 19, 28)] + [(y, 18, 29) for y in range(3, 12)] + [(12, 19, 28)]:
+            P.span("hair", y + oy, x0, x1, light=0, dark=1, deep=0)
+        for x in (21, 23, 25):
+            P.R(None, x, 1 + oy)
+        for x in (19, 22, 25, 28):
+            P.R(None, x, 12 + oy)
+        for x, y in ((22, 2), (25, 3), (20, 4), (23, 5), (27, 6), (19, 7), (22, 8), (25, 9), (20, 10), (27, 10)):
+            H("L", x, y)
+            H("D", x + 1, y + 1)
+        for x, y in ((24, 6), (21, 6), (26, 8), (23, 10), (28, 4)):
+            H("X", x, y)
         return
-    # short, ponytail and bun share a rounded cap of hair
-    R(hair, 9, y0, 6, 1)
-    R(hair, 8, y0 + 1, 8, 6)
-    R(hair, 9, y0 + 7, 6, 1)
-    R(hl, 10, y0 + 1, 3, 1)
-    R(hl, 9, y0 + 2, 1, 2)
-    R(hd, 14, y0 + 2, 1, 4)
-    R(hd, 9, y0 + 7, 6, 1)
+    for y, x0, x1 in [(1, 21, 26), (2, 20, 27)] + [(y, 19, 28) for y in range(3, 11)] + [(11, 20, 27)]:
+        P.span("hair", y + oy, x0, x1, light=0, dark=2, deep=1)
+    for x in range(21, 27, 2):                                                      # ragged hairline
+        P.R(("skin", "B"), x, 11 + oy)
+    for x, y in ((22, 2), (23, 2), (21, 3), (22, 3), (20, 4), (20, 5)):
+        H("L", x, y)
+    for x, y in ((24, 4), (25, 5), (22, 6), (26, 7), (23, 8)):
+        H("D", x, y)
     if style == "bun":
-        R(hair, 10, y0 - 1, 4, 3)
-        R(hl, 11, y0 - 1, 1, 1)
-        R(sec, 11, y0 + 2, 2, 1)
+        for y, x0, x1 in ((1, 22, 25), (2, 21, 26), (3, 21, 26), (4, 21, 26), (5, 22, 25)):
+            P.span("hair", y + oy, x0, x1, light=1, dark=1, deep=0)
+        H("L", 22, 2, 2, 1)
+        P.R(("sec", "B"), 21, 6 + oy, 6, 1)
+        P.R(("sec", "D"), 26, 6 + oy, 1, 1)
     elif style == "ponytail":
-        sway = int(round(math.sin(2 * math.pi * frame / RUN_FRAMES)))
-        R(sec, 11, y0 + 7, 2, 1)
-        R(hair, 11 + sway, y0 + 8, 2, 4)
-        R(hair, 11 + sway * 2, y0 + 12, 2, 3)
-        R(hd, 12 + sway, y0 + 8, 1, 4)
-        R(hl, 11 + sway * 2, y0 + 12, 1, 1)
+        sway = 0 if pose == STAND_FRAME else int(round(1.5 * math.sin(2 * math.pi * pose / RUN_FRAMES)))
+        P.R(("sec", "B"), 22, 10 + oy, 4, 1)
+        for k in range(14):
+            y = 11 + k
+            cx = 23 + int(round(sway * k / 13.0))
+            w = 4 if k < 9 else 3 if k < 12 else 2
+            P.span("hair", y + oy, cx - w // 2 + (0 if w > 2 else 1), cx + (w - 1) // 2 + (0 if w > 2 else 1),
+                   light=1, dark=1)
 
 
-def make_runner_img(prim, sec, skin, hair, shoe, frame, female, style="short"):
-    """Back view, 24x48, one of RUN_FRAMES poses: hair, racerback singlet with a sash, bent arms, kicking legs."""
-    s = pygame.Surface((24, 48), pygame.SRCALPHA)
-    prim, sec, skin, hair, shoe = tuple(prim), tuple(sec), tuple(skin), tuple(hair), tuple(shoe)
+def _big_grid(style, pose):
+    P = _Grid(48, 96)
+    stand = pose == STAND_FRAME
+    by = RUN_BOB[pose]
+    oy = 1 + by
+    arms = {s: 0.0 if stand else arm_swing(pose, s) for s in (-1, 1)}
+    for s in (-1, 1):
+        if arms[s] <= 0.3:               # swung forward: behind the body
+            _big_arm(P, s, arms[s], oy)
+    ph = {s: 0 if stand else leg_phase(pose, s) for s in (-1, 1)}
+    for s in sorted((-1, 1), key=lambda s: ph[s] in (2, 3, 4)):     # a leg kicking up behind is nearest the camera
+        _big_leg(P, s, ph[s], by, stand)
+    _big_shorts(P, oy)
+    _big_torso(P, oy)
+    _big_head(P, style, pose, oy)
+    for s in (-1, 1):
+        if arms[s] > 0.3:                # swung back: in front of the body
+            _big_arm(P, s, arms[s], oy)
+    return P
 
-    def R(c, x, y, w=1, h=1):
-        if w > 0 and h > 0:
-            s.fill(c, (x, y, w, h))
-    frame %= RUN_FRAMES
-    by = 0 if frame % 4 == 0 else -1               # the body floats between foot strikes
-    sl, sd = shade(skin, 1.12), shade(skin, 0.75)
-    pl, pd = shade(prim, 1.25), shade(prim, 0.75)
-    secd = shade(sec, 0.75)
-    hip = 30 + by
-    # ---- legs (behind the shorts)
-    for side in (-1, 1):
-        lift = leg_lift(frame, side)
-        x = 9 if side < 0 else 13
-        foot = 47 - int(round(lift * 8))           # bottom of the shoe
-        knee = hip + 8
-        R(skin, x, hip, 3, knee - hip)
-        R(sl, x, hip, 1, knee - hip)
-        R(sd, x + 2, hip, 1, knee - hip)
-        calf_top = min(knee, foot - 5)
-        R(skin, x, calf_top, 3, foot - 4 - calf_top)
-        R(sd, x + 2, calf_top, 1, foot - 4 - calf_top)
-        if lift < 0.3:
-            R(sd, x + 1, knee, 1, 1)               # back of the knee
-        R(SOCK_COL, x, foot - 4, 3, 2)
-        R(shoe, x, foot - 2, 3, 2)
-        R(shade(shoe, 1.3), x, foot - 2, 1, 1)
-        R(SOLE_COL, x, foot, 3, 1)
-        if lift >= 0.75:                            # heel kicked up: the sole faces the camera
-            R(SOLE_COL, x, foot - 1, 3, 1)
-    # ---- forward-swung arms go behind the body
-    arms = {side: arm_swing(frame, side) for side in (-1, 1)}
 
-    def arm(side):
-        p = arms[side]
-        ax = 5 if side < 0 else 17
-        top = 12 + by
-        elbow = 18 + by - int(round(p * 2))
-        R(skin, ax, top, 2, elbow - top)
-        R(sl if side < 0 else sd, ax + (0 if side < 0 else 1), top, 1, elbow - top)
-        if p > 0.3:                                 # back: forearm hangs behind, fist low
-            R(skin, ax + side, elbow, 2, 4)
-            R(sd, ax + side, elbow + 3, 2, 1)
-        elif p < -0.3:                              # forward: forearm folds in front of the body
-            R(skin, ax - side, elbow - 1, 2, 2)
+TONE_RANK = {"L": 3, "D": 2, "X": 1, "B": 0}
+LAYER_RANK = {"fix": 5, "sec": 4, "hair": 3, "shoe": 2, "prim": 1, "skin": 0}
+
+
+def _half_grid(big):
+    """The 24x48 runner: each 2x2 block of the 48x96 drawing keeps its commonest label; ties go by LAYER_RANK,
+    then TONE_RANK (details win), then the label itself, so the result never depends on set order."""
+    P = _Grid(big.w // 2, big.h // 2)
+    g = big.g
+    for y in range(P.h):
+        for x in range(P.w):
+            labs = [l for l in (g[2 * y][2 * x], g[2 * y][2 * x + 1], g[2 * y + 1][2 * x], g[2 * y + 1][2 * x + 1]) if l]
+            if len(labs) < 2:
+                continue
+            P.g[y][x] = max(set(labs), key=lambda l: (labs.count(l), LAYER_RANK[l[0]], TONE_RANK.get(l[1], 0), l))
+    return P
+
+
+def _small_grid(style, pose):
+    P = _Grid(12, 24)
+    stand = pose == STAND_FRAME
+    q = 0 if stand else pose // 2        # four poses
+    sk = lambda t, x, y, w=1, h=1: P.R(("skin", t), x, y, w, h)
+    hr = lambda t, x, y, w=1, h=1: P.R(("hair", t), x, y, w, h)
+    sk("B", 3, 2, 1, 2)                  # ears, head, neck
+    sk("D", 8, 2, 1, 2)
+    sk("B", 4, 1, 4, 4)
+    sk("D", 7, 1, 1, 4)
+    if style == "curly":
+        hr("B", 3, 1, 6, 3)
+        hr("B", 4, 4, 4, 1)
+        hr("L", 4, 1)
+        hr("D", 7, 2, 2, 2)
+    elif style == "buzz":
+        hr("B", 4, 1, 4, 2)
+        hr("L", 4, 1)
+        hr("D", 7, 2)
+    else:
+        hr("B", 4, 1, 4, 3)
+        hr("L", 4, 1)
+        hr("D", 7, 2, 1, 2)
+        if style == "bun":
+            hr("L", 5, 1, 2, 1)
+            P.R(("sec", "B"), 5, 3, 2, 1)
+        elif style == "ponytail":
+            sway = 0 if stand else (0, 1, 0, -1)[q]
+            P.R(("sec", "B"), 5, 4, 2, 1)
+            hr("B", 5 + sway, 5, 2, 3)
+            hr("D", 6 + sway, 6, 1, 2)
+    for y in range(5, 12):               # singlet and bib
+        P.span("prim", y, 3, 8)
+    P.R(("sec", "B"), 3, 5)
+    P.R(("sec", "B"), 8, 5)
+    P.R(("fix", BIB_COL), 4, 7, 4, 3)
+    P.R(("fix", BIB_SHADE), 4, 9, 4, 1)
+    back = {0: (True, False), 1: (False, False), 2: (False, True), 3: (False, False)}[q]
+    for x, s in ((2, 0), (9, 1)):        # arms
+        if stand:
+            top = 7
         else:
-            R(skin, ax, elbow, 2, 3)
-            R(sd, ax, elbow + 2, 2, 1)
-    for side in (-1, 1):
-        if arms[side] <= 0.3:
-            arm(side)
-    # ---- shorts
-    R(sec, 7, hip - 6, 10, 7)
-    R(secd, 15, hip - 6, 2, 7)
-    R(secd, 7, hip, 10, 1)
-    R(secd, 11, hip - 2, 2, 3)
-    # ---- racerback singlet with a diagonal sash
-    R(skin, 6, 11 + by, 12, 3)                       # shoulders
-    R(sl, 6, 11 + by, 2, 1)
-    R(sd, 16, 11 + by, 2, 3)
-    R(prim, 8, 11 + by, 8, 2)
-    R(prim, 7, 13 + by, 10, 11)
-    R(pl, 7, 13 + by, 1, 11)
-    R(pl, 8, 11 + by, 1, 2)
-    R(pd, 16, 13 + by, 1, 11)
-    R(pd, 15, 11 + by, 1, 2)
-    R(pd, 7, 23 + by, 10, 1)
-    for k in range(10):
-        R(sec, 8 + int(k * 0.75), 13 + by + k, 2, 1)
-    # ---- neck and head
-    R(skin, 10, 9 + by, 4, 2)
-    R(sd, 13, 9 + by, 1, 2)
-    paint_hair(R, style, hair, skin, frame, 1 + by, sec)
-    # ---- back-swung arms in front
-    for side in (-1, 1):
-        if arms[side] > 0.3:
-            arm(side)
+            top = 6 if back[s] else 7
+        P.R(("skin", "B" if s == 0 else "D"), x, top, 1, 3)
+    for y in range(12, 15):              # shorts
+        P.span("sec", y, 3, 8)
+    P.R(("sec", "D"), 5, 13, 2, 2)
+    legs = ("p", "p") if stand else {0: ("p", "k"), 1: ("m", "m"), 2: ("k", "p"), 3: ("m", "m")}[q]
+    for x, st in ((4, legs[0]), (6, legs[1])):
+        if st == "p":
+            P.span("skin", 15, x, x + 1, light=0, dark=1)
+            P.R(("skin", "B"), x, 16, 2, 4)
+            P.R(("skin", "D"), x + 1, 16, 1, 4)
+            P.R(("fix", SOCK_COL), x, 20, 2, 1)
+            P.R(("shoe", "B"), x, 21, 2, 1)
+            P.R(("fix", SOLE_COL), x, 22, 2, 1)
+        elif st == "k":
+            P.R(("skin", "B"), x, 15, 2, 2)
+            P.R(("shoe", "B"), x, 17, 2, 1)
+            P.R(("fix", SOLE_COL), x, 18, 2, 2)
+        else:
+            P.R(("skin", "B"), x, 15, 2, 4)
+            P.R(("skin", "D"), x + 1, 15, 1, 4)
+            P.R(("fix", SOCK_COL), x, 19, 2, 1)
+            P.R(("shoe", "B"), x, 20, 2, 1)
+            P.R(("fix", SOLE_COL), x, 21, 2, 1)
+    return P
+
+
+def _outlined(P):
+    """The drawing with a 1-px dark outline round its silhouette."""
+    g, W, H = P.g, P.w, P.h
+    out = _Grid(W, H)
+    out.g = [row[:] for row in g]
+    for y in range(H):
+        for x in range(W):
+            if g[y][x] is None and any(0 <= x + dx < W and 0 <= y + dy < H and g[y + dy][x + dx] is not None
+                                       for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))):
+                out.g[y][x] = ("fix", OUTLINE_COL)
+    return out
+
+
+def _grid_rects(P):
+    """The drawing as filled rectangles: runs along each row, merged down while they repeat."""
+    out, open_ = [], {}
+    for y in range(P.h + 1):
+        runs = set()
+        if y < P.h:
+            row, x = P.g[y], 0
+            while x < P.w:
+                lab = row[x]
+                if lab is None:
+                    x += 1
+                    continue
+                x0 = x
+                while x < P.w and row[x] == lab:
+                    x += 1
+                runs.add((x0, x, lab))
+        for key in [k for k in open_ if k not in runs]:
+            y0 = open_.pop(key)
+            out.append((key[2], key[0], y0, key[1] - key[0], y - y0))
+        for key in runs:
+            open_.setdefault(key, y)
+    return out
+
+
+def _grid_masks(P):
+    """Grey masks for each colour of the runner (tinted later), each cut to its own box with that box's
+    corner, and one surface of fixed colours."""
+    groups = {}
+    for (layer, t), x, y, w, h in _grid_rects(P):
+        key = ("fix", "fix") if layer == "fix" else (layer, "light" if t == "L" else "main")
+        groups.setdefault(key, []).append((t, x, y, w, h))
+    out, fixed = [], None
+    for key in sorted(groups):
+        rects = groups[key]
+        x0, y0 = min(r[1] for r in rects), min(r[2] for r in rects)
+        x1, y1 = max(r[1] + r[3] for r in rects), max(r[2] + r[4] for r in rects)
+        s = pygame.Surface((x1 - x0, y1 - y0), pygame.SRCALPHA)
+        for t, x, y, w, h in rects:
+            s.fill(t if key[0] == "fix" else (TONE_G[t],) * 3, (x - x0, y - y0, w, h))
+        if key[0] == "fix":
+            fixed = (s, (x0, y0))
+        else:
+            out.append((key[0], key[1], s, (x0, y0)))
+    return out, fixed
+
+
+_RUN_MASKS = {}
+
+
+def runner_masks(level, style):
+    """Every pose of one level and hairstyle as masks, made once and kept."""
+    key = (level, style)
+    m = _RUN_MASKS.get(key)
+    if m is None:
+        if level == "small":
+            grids = [_small_grid(style, k) for k in range(RUN_FRAMES + 1)]
+        elif level == "mid":
+            grids = [_half_grid(_big_grid(style, k)) for k in range(RUN_FRAMES + 1)]
+        else:
+            grids = [_big_grid(style, k) for k in range(RUN_FRAMES + 1)]
+        m = _RUN_MASKS[key] = [_grid_masks(_outlined(g)) for g in grids]
+    return m
+
+
+_TINTS = {}
+_TINT_PX = [0]
+TINT_CACHE_PX = 4000000      # tinted mask pixels kept (teammates, skin tones and shoe colours share them)
+
+
+def _tinted(key, m, c):
+    t = _TINTS.get(key)
+    if t is None:
+        n = m.get_width() * m.get_height()
+        if _TINT_PX[0] + n > TINT_CACHE_PX:
+            _TINTS.clear()
+            _TINT_PX[0] = 0
+        t = m.copy()
+        t.fill(c, special_flags=pygame.BLEND_RGBA_MULT)
+        _TINTS[key] = t
+        _TINT_PX[0] += n
+    return t
+
+
+def tint_runner(level, prim, sec, skin, hair, shoe, frame, style):
+    """One runner sprite: each colour's mask tinted (kept for the next runner in that colour) and laid down,
+    then the fixed colours."""
+    style = style if style in LOOK_STYLES else "short"
+    pose = run_pose(frame)
+    masks, fixed = runner_masks(level, style)[pose]
+    cols = {"prim": prim, "sec": sec, "skin": skin, "hair": hair, "shoe": shoe}
+    s = pygame.Surface(RUN_SIZE[level], pygame.SRCALPHA)
+    for k, (layer, kind, m, at) in enumerate(masks):
+        c = tuple(cols[layer])[:3]
+        if kind == "light":
+            c = shade(c, LIGHT_F[layer])
+        s.blit(_tinted((level, style, pose, k, c), m, c), at)
+    if fixed is not None:
+        s.blit(fixed[0], fixed[1])
     return s
 
 
-def make_runner_small(prim, sec, skin, hair, shoe, frame, female, style="short"):
-    """Far-away runner: the same runner in 12x24, four poses (frame k shows pose k // 2)."""
-    s = pygame.Surface((12, 24), pygame.SRCALPHA)
-    prim, sec = tuple(prim), tuple(sec)
+def make_runner_big(prim, sec, skin, hair, shoe, frame, female, style="short"):
+    """Back view, 48x96, for runners drawn 48 px tall or more: racing form, bib, shading and an outline."""
+    return tint_runner("big", prim, sec, skin, hair, shoe, frame, style)
 
-    def R(c, x, y, w, h):
-        s.fill(c, (x, y, w, h))
-    pose = (frame % RUN_FRAMES) // 2
-    R(hair, 4, 0, 4, 4)
-    R(skin, 3, 1, 1, 2)
-    R(skin, 8, 1, 1, 2)
-    R(skin, 5, 4, 2, 1)
-    if style in ("ponytail", "bun"):
-        R(hair, 5, 3, 2, 4)
-    R(prim, 3, 5, 6, 7)
-    R(shade(prim, 1.25), 3, 5, 1, 7)
-    R(shade(prim, 0.75), 8, 5, 1, 7)
-    R(sec, 4, 6, 2, 1)
-    R(sec, 5, 7, 2, 1)
-    R(sec, 6, 8, 2, 1)
-    a = (1, 0, -1, 0)[pose]
-    R(skin, 2, 6 + a, 1, 4)
-    R(skin, 9, 6 - a, 1, 4)
-    R(sec, 3, 12, 6, 3)
-    legs = {0: ("k", "p"), 1: ("m", "m"), 2: ("p", "k"), 3: ("m", "m")}[pose]
-    for x, st in ((4, legs[0]), (6, legs[1])):
-        if st == "p":
-            R(skin, x, 15, 2, 7)
-            R(shoe, x, 22, 2, 2)
-        elif st == "k":
-            R(skin, x, 15, 2, 4)
-            R(shoe, x, 19, 2, 2)
-        else:
-            R(skin, x, 15, 2, 6)
-            R(shoe, x, 21, 2, 2)
+
+def make_runner_img(prim, sec, skin, hair, shoe, frame, female, style="short"):
+    """Back view, 24x48: the big runner drawn at half size."""
+    return tint_runner("mid", prim, sec, skin, hair, shoe, frame, style)
+
+
+def make_runner_small(prim, sec, skin, hair, shoe, frame, female, style="short"):
+    """Far-away runner, 12x24, four stride poses (frame k shows pose k // 2) and the stance."""
+    return tint_runner("small", prim, sec, skin, hair, shoe, frame, style)
+
+
+RUN_MAKERS = {"small": make_runner_small, "mid": make_runner_img, "big": make_runner_big}
+BIB_GLYPHS = ("111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+              "111100111001111", "111100111101111", "111001010010010", "111101111101111", "111101111001111")
+
+
+def bib_number(race, r):
+    """The number on a runner's bib: their place in the entry list, from 1."""
+    return race.R.index(r) + 1
+
+
+def make_bib_digits(num):
+    """The bib number in 3x5 digits (the last three digits), dark on clear, at 1x for a 96-px runner."""
+    txt = str(int(num))[-3:]
+    s = pygame.Surface((4 * len(txt) - 1, 5), pygame.SRCALPHA)
+    for k, ch in enumerate(txt):
+        bits = BIB_GLYPHS[int(ch)]
+        for i, b in enumerate(bits):
+            if b == "1":
+                s.fill(BIB_INK, (4 * k + i % 3, i // 3, 1, 1))
     return s
 
 
@@ -2976,166 +3421,272 @@ def make_side_runner(prim, sec, skin, hair, shoe, frame, female, style="short"):
     return s
 
 
-ARM_W, ARM_H = 40, 64
+ARM_W, ARM_H = 80, 128
+WATCH_COL = (96, 214, 196)       # the lit face of the watch on the left wrist
+WATCH_CASE = (150, 152, 162)
+WATCH_STRAP = (26, 26, 32)
+
+
+def arm_centre(y):
+    """Middle and width of the forearm at row y of the arm sprite (the old 40x64 shape at 2x)."""
+    return 40 + (y - 32) * 0.26, 22 + 2 * ((y - 32) // 24)
 
 
 def make_arm_img(skin, band, side):
-    """The runner's own forearm at the bottom of the race view, rising to a fist at the top centre.
-    side=1 is the right arm; side=-1 is its exact mirror."""
+    """The runner's own forearm at the bottom of the race view, rising to a fist at the top centre: knuckles,
+    curled fingers with nails, the thumb on the inside, a wristband, and a watch on the left wrist.
+    side=1 is the right arm; side=-1 is its mirror, plus the watch."""
     s = pygame.Surface((ARM_W, ARM_H), pygame.SRCALPHA)
-    skin, band = tuple(skin), tuple(band)
-    sl, sd, so = shade(skin, 1.15), shade(skin, 0.8), shade(skin, 0.6)
+    skin, band = tuple(skin)[:3], tuple(band)[:3]
+    sl, sh, sd, so = shade(skin, 1.15), shade(skin, 1.3), shade(skin, 0.8), shade(skin, 0.6)
+    nail = tuple(int(c * 0.55 + n * 0.45) for c, n in zip(skin, (255, 214, 214)))
+    edge = shade(skin, 0.42)
 
     def R(c, x, y, w=1, h=1):
-        if side < 0:
-            x = ARM_W - x - w
-        s.fill(c, (x, y, w, h))
-    # forearm, slanting down and out to the bottom corner
-    for y in range(16, ARM_H):
-        cx = 20 + (y - 16) * 0.26
-        w = 11 + (y - 16) // 12
+        if w > 0 and h > 0:
+            s.fill(c, (ARM_W - x - w if side < 0 else x, y, w, h))
+    # forearm, slanting down and out to the bottom corner: lit stripe, a muscle shadow, dark edges
+    for y in range(32, ARM_H):
+        cx, w = arm_centre(y)
         x0 = int(cx - w / 2)
         R(skin, x0, y, w)
-        R(so, x0, y)
-        R(so, x0 + w - 1, y)
-        R(sl, x0 + 1, y, 2)
-        R(sd, x0 + w - 3, y, 2)
-    # wristband
-    for y in range(15, 21):
-        cx = 20 + (y - 16) * 0.26
-        x0 = int(cx - 6.5)
-        R(band, x0, y, 13)
-        R(shade(band, 0.7), x0, y)
-        R(shade(band, 0.7), x0 + 12, y)
-    R(shade(band, 1.25), 15, 15, 9)
-    R(shade(band, 0.7), 14, 20, 13)
-    # fist: back of the hand, four knuckles, thumb on the inside
-    R(skin, 13, 4, 14, 11)
-    R(skin, 14, 3, 12, 1)
-    R(so, 13, 4, 1, 11)
-    R(so, 26, 4, 1, 11)
-    R(so, 14, 2, 12, 1)
-    R(sl, 14, 3, 12, 1)
-    for k in range(4):
-        R(sl, 14 + k * 3, 4, 2, 1)
+        R(edge, x0, y)
+        R(edge, x0 + w - 1, y)
+        R(sl, x0 + 2, y, 4)
+        R(sh, x0 + 3, y, 1)
+        R(sd, x0 + w - 6, y, 3)
+        R(so, x0 + w - 3, y, 2)
+        if 60 <= y < 100:
+            R(sd, x0 + w // 2 - 1, y, 1)                 # the groove between forearm muscles
+    # wristband in the team's second colour, ribbed
+    bl, bd, bo = shade(band, 1.25), shade(band, 0.78), shade(band, 0.55)
+    for y in range(29, 42):
+        cx, _ = arm_centre(y)
+        x0 = int(cx - 13)
+        R(band, x0, y, 26)
+        R(bo, x0, y)
+        R(bo, x0 + 25, y)
+        R(bl, x0 + 2, y, 3)
+        R(bd, x0 + 20, y, 4)
+        if y % 3 == 0:
+            R(bd, x0 + 1, y, 24)
+    R(bl, 28, 29, 22)
+    R(bo, 27, 41, 26)
+    # fist: the back of the hand, four knuckles, curled fingers with nails, the thumb on the inside
+    R(skin, 26, 8, 28, 20)
+    R(skin, 28, 6, 24, 2)
+    R(edge, 26, 8, 1, 20)
+    R(edge, 53, 8, 1, 20)
+    R(edge, 28, 5, 24, 1)
+    R(edge, 27, 6, 1, 2)
+    R(edge, 52, 6, 1, 2)
+    R(edge, 26, 28, 28, 1)
+    for k in range(4):                                  # knuckles
+        x = 28 + k * 6
+        R(sl, x, 6, 5, 3)
+        R(sh, x + 1, 6, 2, 1)
+        R(sd, x, 9, 5, 1)
         if k:
-            R(sd, 13 + k * 3, 4, 1, 4)
-    R(sd, 14, 8, 12, 1)
-    R(sd, 24, 9, 2, 5)
-    R(skin, 10, 7, 4, 5)                      # thumb
-    R(so, 10, 7, 1, 5)
-    R(so, 10, 12, 4, 1)
-    R(sl, 11, 7, 2, 1)
-    R(so, 13, 14, 14, 1)
+            R(so, x - 1, 6, 1, 8)
+    for k in range(4):                                  # curled fingers: two joints and a nail each
+        x = 28 + k * 6
+        R(sd, x, 15, 5, 1)
+        R(sl, x, 16, 2, 1)
+        R(so, x + 4, 16, 1, 9)
+        if k:
+            R(so, x - 1, 15, 1, 11)
+        R(nail, x + 1, 22, 3, 2)
+        R(sh, x + 1, 22, 1, 1)
+        R(sd, x, 25, 5, 1)
+    R(sd, 27, 27, 26, 1)
+    for y in range(12, 28):                             # thumb, angled along the index finger to its tip
+        x0 = 21 + (y - 12) // 3
+        w = 9 if 13 <= y <= 25 else 7
+        x0 += (9 - w) // 2
+        R(skin, x0, y, w)
+        R(edge, x0 - 1, y)
+        R(sl, x0, y, 2)
+        R(sd, x0 + w - 2, y, 2)
+    R(edge, 22, 11, 7, 1)
+    R(sh, 23, 12, 3, 1)
+    R(nail, 23, 13, 4, 4)
+    R(sh, 23, 13, 1, 1)
+    R(so, 23, 17, 4, 1)
+    R(so, 25, 22, 5, 1)                                 # the thumb's joint crease
+    R(edge, 26, 28, 4, 1)
+    for x, y in ((26, 8), (27, 7), (53, 8), (52, 7)):   # rounder top corners
+        R((0, 0, 0, 0), x, y)
+    if side < 0:                                        # the watch, just below the band
+        for y in range(44, 56):
+            cx, w = arm_centre(y)
+            x0 = int(cx - w / 2)
+            R(WATCH_STRAP, x0, y, w)
+        R(WATCH_CASE, 38, 43, 14, 14)
+        R(shade(WATCH_CASE, 1.2), 38, 43, 14, 1)
+        R(shade(WATCH_CASE, 0.6), 38, 56, 14, 1)
+        R(WATCH_COL, 40, 45, 10, 10)
+        R(shade(WATCH_COL, 0.45), 42, 48, 2, 4)
+        R(shade(WATCH_COL, 0.45), 46, 48, 2, 4)
+        R(shade(WATCH_COL, 1.15), 40, 45, 10, 1)
     return s
 
 
-FAN_FRAMES = 3
+FAN_FRAMES = 4
+BELL_COL = (214, 182, 72)
+SIGN_COLS = [(250, 250, 240), (255, 240, 120), (200, 230, 255), (255, 210, 220)]
+
+
+def _fan_traits(seed):
+    rng = random.Random(seed)
+    t = dict(skin=rng.choice(SKINS), hair=rng.choice(HAIRS), shirt=rng.choice(JERSEYS),
+             pants=rng.choice([(40, 40, 70), (60, 60, 60), (90, 70, 50), (30, 50, 90)]), hs=rng.randrange(4),
+             hat=rng.choice(JERSEYS), stripe=rng.random() < 0.4, sign=rng.choice(SIGN_COLS), ink=rng.choice(JERSEYS))
+    roll = rng.random()
+    t["pose"] = ("bell" if roll < 0.15 else "sign" if roll < 0.3 else "clap" if roll < 0.55 else
+                 "cheer" if roll < 0.68 else "wave")
+    return t
+
+
+def fan_pose(seed):
+    """What a spectator does: wave, clap, cheer (a fist pump), ring a cowbell or hold up a sign."""
+    return _fan_traits(seed)["pose"]
 
 
 def make_fan_img(seed, snow=False, frame=0):
-    """A spectator, 16x32, facing the course. The frame moves the arms (waving, clapping, cowbells, signs)."""
-    rng = random.Random(seed)
-    skin = rng.choice(SKINS)
-    hair = rng.choice(HAIRS)
-    shirt = rng.choice(JERSEYS)
-    pants = rng.choice([(40, 40, 70), (60, 60, 60), (90, 70, 50), (30, 50, 90)])
-    hs = rng.randrange(4)                     # 0 short, 1 long, 2 cap, 3 curly
-    pose = rng.choice(("wave", "wave", "clap", "cheer"))
-    roll = rng.random()
-    prop = "bell" if roll < 0.15 else ("sign" if roll < 0.30 else None)
-    sign_col = rng.choice([(250, 250, 240), (255, 240, 120), (200, 230, 255), (255, 210, 220)])
-    hat = rng.choice(JERSEYS)
-    stripe = rng.random() < 0.4
-    s = pygame.Surface((16, 32), pygame.SRCALPHA)
+    """A spectator, 32x64, facing the course, shaded from the upper left. The frame (of FAN_FRAMES) moves the arms."""
+    t = _fan_traits(seed)
+    skin, hair, shirt, pants, hat, pose = t["skin"], t["hair"], t["shirt"], t["pants"], t["hat"], t["pose"]
+    s = pygame.Surface((32, 64), pygame.SRCALPHA)
 
     def R(c, x, y, w=1, h=1):
-        s.fill(c, (x, y, w, h))
+        if w > 0 and h > 0:
+            s.fill(c, (x, y, w, h))
     f = frame % FAN_FRAMES
-    sd = shade(skin, 0.75)
+    sd = shade(skin, 0.78)
     top = shade(shirt, 0.8) if snow else shirt
     # legs and shoes
-    R(pants, 5, 21, 3, 8)
-    R(pants, 8, 21, 3, 8)
-    R(shade(pants, 0.7), 7, 23, 2, 6)
-    R((30, 30, 30), 4, 29, 4, 2)
-    R((30, 30, 30), 8, 29, 4, 2)
+    R(pants, 10, 42, 6, 16)
+    R(pants, 16, 42, 6, 16)
+    R(shade(pants, 1.2), 10, 42, 1, 16)
+    R(shade(pants, 0.7), 15, 46, 2, 12)
+    R(shade(pants, 0.7), 21, 42, 1, 16)
+    for x in (8, 17):
+        R((36, 36, 40), x, 58, 8, 3)
+        R((222, 222, 222), x, 61, 8, 1)
+        R((70, 70, 76), x + 1, 58, 2, 1)
     # body
     if snow:
-        R(top, 3, 12, 10, 10)
-        R(shade(top, 0.75), 3, 21, 10, 1)
-        R(shade(top, 1.2), 4, 13, 1, 7)
-        R((200, 200, 200), 8, 13, 1, 8)       # zip
-        R(hat, 5, 11, 6, 2)                   # scarf
-        R(hat, 9, 13, 2, 3)
+        R(top, 6, 24, 20, 20)
+        R(shade(top, 1.2), 7, 26, 2, 15)
+        R(shade(top, 0.75), 22, 26, 3, 17)
+        R(shade(top, 0.7), 6, 42, 20, 2)
+        R((205, 205, 210), 16, 26, 1, 16)
+        R(hat, 10, 21, 12, 4)
+        R(shade(hat, 0.75), 10, 24, 12, 1)
+        R(hat, 18, 25, 4, 7)
+        R(shade(hat, 0.75), 18, 31, 4, 1)
     else:
-        R(top, 4, 12, 8, 9)
-        R(shade(top, 1.2), 4, 12, 1, 9)
-        R(shade(top, 0.75), 11, 12, 1, 9)
-        if stripe:
-            R(shade(top, 0.6) if sum(top) > 400 else (240, 240, 240), 4, 15, 8, 1)
-        R(skin, 7, 12, 2, 1)
+        R(top, 8, 24, 16, 18)
+        R(shade(top, 1.2), 8, 24, 2, 18)
+        R(shade(top, 0.75), 22, 24, 2, 18)
+        R(shade(top, 0.85), 8, 40, 16, 2)
+        R(shade(top, 0.7), 13, 24, 6, 1)
+        if t["stripe"]:
+            R(shade(top, 0.6) if sum(top) > 400 else (240, 240, 240), 8, 30, 16, 2)
+        R(skin, 14, 22, 4, 2)
+        R(sd, 14, 23, 4, 1)
     # head
-    R(skin, 7, 11, 2, 1)
-    R(skin, 5, 5, 6, 6)
-    R(sd, 10, 6, 1, 4)
-    R((30, 25, 25), 6, 7, 1, 1)
-    R((30, 25, 25), 9, 7, 1, 1)
-    R(shade(skin, 0.55), 7, 9, 2, 1 if pose == "wave" else 2)
+    R(skin, 10, 10, 12, 12)
+    R(shade(skin, 1.1), 11, 11, 2, 4)
+    R(sd, 20, 12, 2, 9)
+    R(sd, 11, 21, 10, 1)
+    R(sd, 9, 15, 1, 3)
+    R(sd, 22, 15, 1, 3)
+    for ex in (12, 17):
+        R((250, 250, 250), ex, 15, 3, 2)
+        R((30, 25, 25), ex + 1, 15, 2, 2)
+        R(shade(hair, 0.8), ex, 13, 3, 1)
+    loud = pose in ("wave", "cheer", "bell")
+    R((110, 36, 40), 14, 18, 4, 2 if loud else 1)
+    if loud:
+        R((236, 236, 236), 14, 18, 4, 1)
     if snow:
-        R(hat, 5, 3, 6, 3)
-        R(shade(hat, 0.7), 5, 5, 6, 1)
-        R((245, 245, 245), 7, 2, 2, 1)
-    elif hs == 0:
-        R(hair, 5, 4, 6, 2)
-    elif hs == 1:
-        R(hair, 5, 4, 6, 2)
-        R(hair, 4, 5, 1, 6)
-        R(hair, 11, 5, 1, 6)
-    elif hs == 2:
-        R(hat, 5, 3, 6, 2)
-        R(hat, 4, 5, 8, 1)
+        R(hat, 10, 4, 12, 7)
+        R(shade(hat, 1.2), 11, 5, 3, 2)
+        R(shade(hat, 0.7), 9, 10, 14, 2)
+        R((245, 245, 245), 14, 1, 4, 3)
+    elif t["hs"] == 0:
+        R(hair, 10, 8, 12, 4)
+        R(hair, 9, 9, 1, 5)
+        R(hair, 22, 9, 1, 5)
+        R(shade(hair, 1.35), 12, 8, 4, 1)
+    elif t["hs"] == 1:
+        R(hair, 10, 7, 12, 5)
+        R(hair, 8, 9, 2, 13)
+        R(hair, 22, 9, 2, 13)
+        R(shade(hair, 1.35), 12, 7, 5, 1)
+        R(shade(hair, 0.75), 23, 12, 1, 10)
+    elif t["hs"] == 2:
+        R(hat, 10, 6, 12, 4)
+        R(shade(hat, 1.2), 12, 6, 4, 1)
+        R(hat, 8, 10, 16, 2)
+        R(shade(hat, 0.7), 8, 11, 16, 1)
     else:
-        R(hair, 4, 3, 8, 3)
-        R(shade(hair, 1.3), 6, 3, 1, 1)
-        R(shade(hair, 1.3), 9, 4, 1, 1)
+        R(hair, 8, 5, 16, 7)
+        R(hair, 9, 11, 2, 3)
+        R(hair, 21, 11, 2, 3)
+        for cx, cy in ((11, 6), (15, 5), (19, 7), (13, 9)):
+            R(shade(hair, 1.35), cx, cy, 2, 2)
     # arms by pose and frame
-    arm_c = top if snow else skin
-    if prop == "sign":
-        dy = (0, 1, 0)[f]
-        px_line(s, arm_c, (3, 13), (2, 4 + dy), 2)
-        px_line(s, arm_c, (12, 13), (13, 4 + dy), 2)
-        R(shade(sign_col, 0.6), 0, 0 + dy, 16, 6)
-        R(sign_col, 1, 1 + dy, 14, 4)
-    elif prop == "bell":
-        bx = (-1, 1, 0)[f]
-        px_line(s, arm_c, (3, 14), (2, 19), 2)
-        px_line(s, arm_c, (12, 13), (13 + bx, 4), 2)
-        R((200, 170, 60), 12 + bx * 2, 0, 3, 1)
-        R((220, 190, 70), 11 + bx * 2, 1, 5, 3)
-        R((150, 120, 40), 11 + bx * 2, 3, 5, 1)
+    arm = top if snow else skin
+    if pose == "sign":
+        dy = (2, 4, 2, 0)[f]
+        px_line(s, arm, (6, 27), (4, 8 + dy), 4)
+        px_line(s, arm, (25, 27), (27, 8 + dy), 4)
+        R(shade(t["sign"], 0.6), 0, dy - 2, 32, 12)
+        R(t["sign"], 2, dy, 28, 8)
+        for k, (lx, lw) in enumerate(((4, 6), (12, 7), (21, 5))):     # painted words
+            R(t["ink"], lx, dy + 2, lw, 2)
+            R(t["ink"], lx + (k % 2), dy + 5, lw - 2, 1)
+    elif pose == "bell":
+        bx = (-3, 0, 3, 0)[f]
+        px_line(s, arm, (6, 28), (4, 40), 4)
+        R(skin, 3, 40, 4, 4)
+        px_line(s, arm, (25, 27), (26 + bx, 12), 4)
+        R(skin, 25 + bx, 9, 4, 4)
+        R((80, 56, 30), 26 + bx, 0, 2, 3)
+        R(shade(BELL_COL, 0.75), 22 + bx, 2, 10, 7)
+        R(BELL_COL, 23 + bx, 2, 7, 6)
+        R(shade(BELL_COL, 1.2), 23 + bx, 2, 2, 5)
+        R((80, 62, 30), 22 + bx, 8, 10, 1)
+        R((50, 44, 30), 26 + bx - bx // 3, 9, 2, 2)
     elif pose == "wave":
-        ly, ry = (2, 4, 3)[f], (4, 2, 3)[f]
-        px_line(s, arm_c, (3, 13), (2 - (f == 1), ly), 2)
-        px_line(s, arm_c, (12, 13), (13 + (f == 0), ry), 2)
-        R(skin, 1 - (f == 1), ly - 1, 2, 2)
-        R(skin, 13 + (f == 0), ry - 1, 2, 2)
+        ly, ry = (4, 8, 6, 8)[f], (8, 4, 8, 6)[f]
+        lx, rx = 2 - 2 * (f == 1), 28 + 2 * (f == 0)
+        px_line(s, arm, (6, 27), (lx, ly + 2), 4)
+        px_line(s, arm, (25, 27), (rx - 2, ry + 2), 4)
+        R(skin, lx - 1, ly - 1, 4, 4)
+        R(skin, rx - 3, ry - 1, 4, 4)
     elif pose == "clap":
-        gap = (4, 1, 2)[f]
-        px_line(s, arm_c, (3, 13), (8 - gap, 16), 2)
-        px_line(s, arm_c, (12, 13), (8 + gap, 16), 2)
-        R(skin, 7 - gap, 15, 2, 2)
-        R(skin, 8 + gap, 15, 2, 2)
+        gap = (8, 2, 5, 2)[f]
+        px_line(s, arm, (6, 27), (15 - gap, 31), 4)
+        px_line(s, arm, (25, 27), (17 + gap, 31), 4)
+        R(skin, 13 - gap, 30, 4, 4)
+        R(skin, 15 + gap, 30, 4, 4)
     else:                                      # fist pump
-        fy = (1, 6, 3)[f]
-        px_line(s, arm_c, (3, 14), (2, 20), 2)
-        px_line(s, arm_c, (12, 13), (13, fy + 1), 2)
-        R(skin, 12, fy - 1, 3, 3)
+        fy = (2, 12, 6, 12)[f]
+        px_line(s, arm, (6, 28), (4, 40), 4)
+        R(skin, 3, 40, 4, 4)
+        px_line(s, arm, (25, 27), (26, fy + 3), 4)
+        R(skin, 24, fy - 1, 6, 5)
+        R(sd, 24, fy + 3, 6, 1)
     return s
 
 
 SNOW_WHITE = (240, 244, 250)
-SKY_BANDS = 14
+SKY_BANDS = 24
+BAYER4 = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+SUN_COL = (255, 245, 200)
 SKY_GLOW = {"sunny": (255, 225, 170), "hot": (255, 200, 140)}
 
 
@@ -3146,6 +3697,8 @@ def tree_kind(var, bg):
         return "pine"
     if var == 4:
         return "birch"
+    if var == 5 and bg != "desert":
+        return "maple"
     return "oak"
 
 
@@ -3154,8 +3707,37 @@ def tree_world_h(var, bg):
     return 5.0 if tree_kind(var, bg) == "cactus" else 7.0
 
 
-def make_tree_img(var, bg, snow=False):
-    """Pine 24x48, oak and birch 32x40, cactus 16x32: stacked foliage with light and dark sides, a trunk."""
+def leaf_season(month):
+    """Leaves by the meet's month: green to September, turning in October, thin and brown from November."""
+    return "green" if month <= 9 else ("fall" if month == 10 else "late")
+
+
+TREE_LEAVES = {
+    "oak": {"green": [(64, 132, 52), (78, 146, 58), (56, 120, 48)],
+            "fall": [(176, 112, 40), (156, 92, 36), (196, 150, 56)],
+            "late": [(140, 96, 52), (120, 84, 48)]},
+    "birch": {"green": [(128, 176, 72), (140, 184, 80)],
+              "fall": [(232, 200, 72), (220, 184, 60)],
+              "late": [(196, 164, 84), (176, 150, 80)]},
+    "maple": {"green": [(60, 140, 56), (72, 152, 60)],
+              "fall": [(232, 112, 40), (204, 48, 36), (238, 182, 60)],
+              "late": [(150, 82, 44), (128, 70, 40), (170, 112, 56)]},
+}
+TREE_CLUMPS = {
+    "oak": ((32, 29, 22), (16, 35, 14), (48, 35, 14), (32, 15, 14), (20, 21, 12), (44, 21, 12), (9, 43, 8),
+            (55, 43, 8), (25, 9, 9), (40, 9, 9)),
+    "birch": ((32, 27, 18), (20, 39, 12), (44, 39, 12), (32, 13, 12), (24, 21, 10), (40, 21, 10), (14, 47, 7),
+              (50, 47, 7)),
+    "maple": ((32, 30, 20), (18, 33, 13), (46, 33, 13), (32, 14, 14), (22, 19, 11), (42, 19, 11), (13, 44, 8),
+              (51, 44, 8), (32, 44, 10)),
+}
+TRUNK_COLS = {"oak": ((100, 70, 40), (66, 44, 26)), "birch": ((232, 230, 220), (40, 40, 40)),
+              "maple": ((104, 86, 70), (70, 56, 46))}
+
+
+def make_tree_img(var, bg, snow=False, month=10):
+    """Pine 48x96, oak, birch and maple 64x80, cactus 32x64: layered leaf clumps lit from the upper left, bark and
+    roots. Leaves follow the month (leaf_season); pines and cacti stay green. Snow sits on the tops."""
     rng = random.Random(var * 31 + stable_hash(bg))
     kind = tree_kind(var, bg)
 
@@ -3163,88 +3745,132 @@ def make_tree_img(var, bg, snow=False):
         if w > 0 and h > 0:
             s.fill(c, (x, y, w, h))
     if kind == "cactus":
-        s = pygame.Surface((16, 32), pygame.SRCALPHA)
+        s = pygame.Surface((32, 64), pygame.SRCALPHA)
         g = (60 + rng.randint(0, 20), 125 + rng.randint(0, 20), 62)
         gl, gd = shade(g, 1.25), shade(g, 0.7)
-        for x, y, w, h in ((6, 3, 4, 29), (1, 10, 3, 9), (1, 17, 6, 3), (12, 7, 3, 9), (9, 14, 6, 3)):
+        parts = ((12, 6, 8, 58), (2, 20, 6, 18), (2, 34, 12, 6), (24, 14, 6, 18), (18, 28, 12, 6))
+        for x, y, w, h in parts:
             R(s, g, x, y, w, h)
-            R(s, gl, x, y, 1, h)
-            R(s, gd, x + w - 1, y, 1, h)
-        R(s, g, 7, 2, 2, 1)
-        R(s, g, 2, 9, 1, 1)
-        R(s, g, 13, 6, 1, 1)
-        for y in range(5, 30, 4):
-            R(s, gd, 8, y, 1, 1)
+            R(s, gl, x, y, 2, h)
+            R(s, gd, x + w - 2, y, 2, h)
+        R(s, g, 14, 4, 4, 2)
+        R(s, g, 4, 18, 2, 2)
+        R(s, g, 26, 12, 2, 2)
+        for y in range(9, 60, 6):                   # ribs and spines
+            R(s, gd, 15, y, 1, 3)
+            R(s, (236, 232, 200), 13, y + 2, 1, 1)
+            R(s, (236, 232, 200), 19, y - 1, 1, 1)
+        R(s, (236, 110, 150), 14, 3, 4, 2)          # a flower on top
         if snow:
-            for x, y, w in ((6, 2, 4), (1, 9, 3), (12, 6, 3)):
-                R(s, SNOW_WHITE, x, y, w, 1)
+            for x, y, w in ((12, 4, 8), (2, 18, 6), (24, 12, 6)):
+                R(s, SNOW_WHITE, x, y, w, 2)
         return s
     if kind == "pine":
-        s = pygame.Surface((24, 48), pygame.SRCALPHA)
+        s = pygame.Surface((48, 96), pygame.SRCALPHA)
         g = (28 + rng.randint(0, 22), 88 + rng.randint(0, 30), 48 + rng.randint(0, 12))
-        gl, gd, gdd = shade(g, 1.2), shade(g, 0.78), shade(g, 0.6)
-        R(s, (95, 62, 34), 11, 39, 2, 9)
-        R(s, (70, 45, 25), 12, 39, 1, 9)
-        tiers = ((1, 10, 1, 4), (7, 18, 2, 6), (13, 26, 3, 8), (20, 34, 4, 10), (27, 42, 5, 11))
+        gl, gd, gdd = shade(g, 1.22), shade(g, 0.78), shade(g, 0.58)
+        bark, bdark = (95, 62, 34), (66, 42, 24)
+        R(s, bark, 21, 76, 6, 20)
+        R(s, bdark, 25, 76, 2, 20)
+        R(s, bark, 17, 92, 14, 4)
+        R(s, bdark, 17, 95, 14, 1)
+        tiers = ((2, 22, 2, 8), (14, 38, 4, 12), (26, 54, 6, 16), (40, 70, 8, 20), (54, 86, 10, 23))
         for y0, y1, w0, w1 in tiers:
             for y in range(y0, y1):
                 hw = int(round(w0 + (w1 - w0) * (y - y0) / max(1, y1 - y0 - 1)))
-                R(s, gl, 12 - hw, y, hw)
-                R(s, gd, 12, y, hw)
-                R(s, g, 12 - hw // 2, y, hw // 2 + 1)
-            R(s, gdd, 12 - w1, y1 - 1, w1 * 2)
+                R(s, g, 24 - hw, y, 2 * hw)
+                R(s, gl, 24 - hw, y, max(1, hw // 2))
+                R(s, gd, 24 + hw // 3, y, hw - hw // 3)
+            for x in range(24 - w1, 24 + w1 - 1, 3):     # needle tips hanging from the tier
+                R(s, gdd, x, y1 - 1, 2, 2 + (x // 3) % 2)
+            for _ in range(w1):
+                y = rng.randint(y0 + 3, y1 - 3)
+                hw = w0 + (w1 - w0) * (y - y0) / max(1, y1 - y0 - 1)
+                x = rng.randint(int(24 - hw) + 1, int(24 + hw) - 2)
+                R(s, gdd if x >= 24 else gl, x, y, 2, 1)
             if snow:
-                for y in range(y0, min(y0 + 3, y1)):
+                for y in range(y0, min(y0 + 4, y1)):
                     hw = int(round(w0 + (w1 - w0) * (y - y0) / max(1, y1 - y0 - 1)))
-                    R(s, SNOW_WHITE, 12 - hw, y, hw + 1)
-                R(s, SNOW_WHITE, 12 - w1, y1 - 2, w1 // 2 + 1)
-        R(s, gl, 11, 0, 2, 1)
+                    R(s, SNOW_WHITE, 24 - hw, y, hw + 2)
+                R(s, SNOW_WHITE, 24 - w1, y1 - 3, w1 // 2 + 2, 2)
+        R(s, gl, 23, 0, 2, 2)
         return s
-    # oak and birch: a trunk and overlapping round clumps, dark at the back, light on the upper left
-    s = pygame.Surface((32, 40), pygame.SRCALPHA)
-    birch = kind == "birch"
-    if birch:
-        trunk, tdark = (232, 230, 220), (40, 40, 40)
-        base = (120 + rng.randint(0, 30), 170 + rng.randint(0, 20), 70)
+    # oak, birch and maple: a trunk with bark and roots, branches, then the crown in layered clumps
+    s = pygame.Surface((64, 80), pygame.SRCALPHA)
+    season = leaf_season(month)
+    trunk, tdark = TRUNK_COLS[kind]
+    cols = [(120, 110, 100)] if snow else TREE_LEAVES[kind][season]
+    if kind == "oak" and not snow and season == "green":
+        cols = [shade(c, 0.9 + rng.random() * 0.2) for c in cols]
+    clumps = TREE_CLUMPS[kind]
+    if season == "late" and not snow:                 # thin: half the clumps, smaller
+        clumps = [(x, y, r - 3) for k, (x, y, r) in enumerate(clumps) if k % 2 == 0]
+    R(s, trunk, 28, 44, 8, 36)
+    R(s, shade(trunk, 1.15), 28, 44, 2, 36)
+    R(s, shade(trunk, 0.72), 34, 44, 2, 36)
+    R(s, trunk, 24, 74, 16, 6)                      # roots flaring into the ground
+    R(s, trunk, 20, 77, 24, 3)
+    R(s, shade(trunk, 0.72), 36, 74, 5, 6)
+    R(s, shade(trunk, 0.6), 20, 79, 24, 1)
+    px_line(s, trunk, (30, 54), (16, 36), 3)
+    px_line(s, trunk, (34, 50), (48, 34), 3)
+    px_line(s, trunk, (32, 46), (32, 22), 3)
+    if kind == "birch":
+        for y in range(46, 76, 5):
+            R(s, tdark, 28 + (y // 5) % 3 * 2, y, 3, 1)
     else:
-        trunk, tdark = (100, 70, 40), (70, 48, 28)
-        base = (50 + rng.randint(0, 40), 120 + rng.randint(0, 40), 50)
-        if rng.random() < 0.3:
-            base = (200, 120 + rng.randint(0, 40), 40)
-    if snow:
-        base = (120, 110, 100)
-    R(s, trunk, 14, 20, 4, 20)
-    R(s, shade(trunk, 0.8), 17, 20, 1, 20)
-    px_line(s, trunk, (15, 26), (9, 18), 2)
-    px_line(s, trunk, (17, 24), (23, 17), 2)
-    if birch:
-        for y in range(22, 39, 4):
-            R(s, tdark, 14 + (y // 4) % 3, y, 2, 1)
-    else:
-        R(s, tdark, 15, 30, 1, 4)
-    clumps = ((16, 13, 11), (8, 16, 7), (24, 16, 7), (16, 6, 7), (10, 9, 6), (22, 9, 6)) if not birch else \
-        ((16, 12, 9), (10, 18, 6), (22, 18, 6), (16, 5, 6), (12, 9, 5), (20, 9, 5))
-    dark, light = shade(base, 0.72), shade(base, 1.22)
-    for cx, cy, r in clumps:
-        pygame.draw.circle(s, dark, (cx + 1, cy + 1), r)
-    for cx, cy, r in clumps:
-        pygame.draw.circle(s, base, (cx, cy), r - 1)
-    for cx, cy, r in clumps:
-        pygame.draw.circle(s, light, (cx - r // 3, cy - r // 3), max(1, r // 3))
-    for _ in range(14):
-        R(s, dark, rng.randint(6, 26), rng.randint(4, 22), 1, 1)
+        for x, y, h in ((30, 50, 8), (33, 58, 10), (31, 66, 6)):
+            R(s, tdark, x, y, 1, h)
+    for k, (cx, cy, r) in enumerate(clumps):
+        pygame.draw.circle(s, shade(cols[k % len(cols)], 0.62), (cx + 2, cy + 2), r)
+    for k, (cx, cy, r) in enumerate(clumps):
+        pygame.draw.circle(s, shade(cols[k % len(cols)], 0.82), (cx, cy), r - 1)
+    for k, (cx, cy, r) in enumerate(clumps):
+        if r > 5:
+            pygame.draw.circle(s, cols[k % len(cols)], (cx - 1, cy - 1), r - 3)
+    for k, (cx, cy, r) in enumerate(clumps):
+        pygame.draw.circle(s, shade(cols[k % len(cols)], 1.22), (cx - r // 3, cy - r // 3), max(2, r // 3))
+    for k, (cx, cy, r) in enumerate(clumps):           # leaf texture: dark and light dabs
+        c = cols[k % len(cols)]
+        for _ in range(r // 2 + 2):
+            a, d = rng.uniform(0, 2 * math.pi), rng.uniform(0, max(1, r - 3))
+            x, y = int(cx + math.cos(a) * d), int(cy + math.sin(a) * d)
+            R(s, shade(c, 0.66) if y >= cy else shade(c, 1.14), x, y, 2, 1)
+    if season == "late" and not snow:                 # bare twigs showing through
+        for a, b in (((16, 36), (6, 26)), ((48, 34), (58, 24)), ((32, 22), (26, 6)), ((32, 22), (40, 4)),
+                     ((22, 30), (14, 16)), ((44, 28), (52, 14))):
+            px_line(s, shade(trunk, 0.9), a, b, 1)
     if snow:
         for cx, cy, r in clumps:
-            R(s, SNOW_WHITE, cx - r // 2, cy - r + 1, r, 2)
+            R(s, SNOW_WHITE, cx - r // 2, cy - r + 2, r, 3)
     return s
 
 
 LEAF_COLS = [(200, 120, 40), (170, 90, 30), (220, 170, 60)]
 MUD_COL = (62, 44, 26)
+MUD_HI = (92, 70, 46)
+PEBBLE_COLS = [(128, 124, 116), (150, 146, 138), (108, 100, 92)]
+PEBBLE_HI = (198, 194, 186)
+FLOWER_COLS = [(250, 250, 244), (250, 214, 60), (176, 120, 220), (240, 110, 140)]
+CLOVER_BLOOM = (236, 236, 228)
+SPLASH_COL = (196, 208, 228)
+RAIN_COLS = ((190, 200, 225), (160, 172, 200))
+FLAKE_COL = (250, 250, 255)
+NEAR_DETAIL = 40          # strips nearer than this get ground marks and the worn path edge
+EDGE_W = 0.35             # worn edge each side of the path (m)
+EDGE_COL = (116, 124, 62)     # trampled grass along the path
+EDGE_SNOW = (198, 200, 204)
+EDGE_SAND = (170, 140, 92)
 TAPE_COL = (255, 90, 150)
 STAKE_COL = (230, 230, 230)
 SCORE_COL = (255, 190, 60)
 CROWD_FRAMES = 3
+SEAT_COL = (64, 70, 96)          # benches along each row of the stands
+STEP_COL = (120, 124, 136)       # the concrete steps the rows sit on
+AISLE_COL = (168, 170, 178)      # stairs up through the stands
+AISLE_X0, AISLE_GAP, AISLE_W = 74, 160, 8
+RAIL_COL = (210, 212, 220)       # the railing along the front of the stands
+LIGHT_COL = (255, 250, 214)      # lamps on the outdoor light towers
 NEUTRAL_BAR = ((40, 50, 90), (255, 196, 0))
 MEDAL_COLS = {"gold": (240, 200, 60), "silver": (200, 200, 210), "bronze": (205, 127, 50)}
 
@@ -3287,8 +3913,8 @@ def make_icon(kind):
     s.fill(hi, (3, 7, 2, 2))
     s.fill(shade(col, 0.8), (6, 10, 1, 2))
     return s
-SB_W, SB_H = 60, 24          # scoreboard size
-SB_LAYER_X = 150             # where the outdoor board stands along the 640-px background layer
+SB_W, SB_H = 60 * RS, 24 * RS          # scoreboard size
+SB_LAYER_X = 150 * RS                  # where the outdoor board stands along the background layer
 
 
 def clock_text(t):
@@ -3298,26 +3924,241 @@ def clock_text(t):
 
 
 def make_flag_img(ci):
-    """Course flag 12x28: a pole with a ball on top and a big pennant in red, yellow or blue."""
-    s = pygame.Surface((12, 28), pygame.SRCALPHA)
+    """Course flag 24x56: a shaded pole with a ball on top and a big pennant in red, yellow or blue."""
+    s = pygame.Surface((24, 56), pygame.SRCALPHA)
     col = [(230, 30, 30), (250, 220, 0), (30, 90, 230)][ci]
-    s.fill((215, 215, 215), (1, 2, 2, 26))
-    s.fill((150, 150, 155), (2, 2, 1, 26))
-    s.fill((240, 240, 240), (1, 0, 2, 2))
-    for y in range(1, 18):
-        w = 9 - abs(y - 9)                      # widest at the middle row: the point is out to the right
-        s.fill(col if y < 9 else shade(col, 0.8), (3, y, w, 1))
-    s.fill(shade(col, 1.25), (3, 2, 1, 14))
+    s.fill((215, 215, 215), (2, 4, 4, 52))
+    s.fill((250, 250, 250), (2, 4, 1, 52))
+    s.fill((150, 150, 155), (5, 4, 1, 52))
+    s.fill((236, 236, 236), (2, 0, 4, 4))
+    s.fill((255, 255, 255), (2, 0, 2, 2))
+    s.fill((170, 170, 176), (4, 2, 2, 2))
+    for y in range(2, 37):
+        w = 17 - abs(y - 19)                    # widest at the middle row: the point is out to the right
+        if w > 0:
+            s.fill(col if y < 19 else shade(col, 0.8), (6, y, w, 1))
+    s.fill(shade(col, 1.25), (6, 4, 2, 30))
+    s.fill(shade(col, 0.88), (12, 9, 1, 20))        # a fold
+    s.fill((96, 96, 100), (1, 54, 6, 2))
     return s
 
 
-def make_cloud(seed):
+PROP_H = {"bush": 0.9, "rock": 0.6, "log": 0.45, "fence": 1.1, "tent": 3.0, "mile": 1.5, "chute": 1.2,
+          "hj_mat": 2.0, "pv_standards": 5.0, "shot_ring": 0.4}
+INFIELD = (("hj_mat", 38, 6.0), ("shot_ring", 44, 3.5), ("pv_standards", 88, 7.0))   # kind, lap segment, metres in
+PROP_NEAR = 60            # props are drawn for strips nearer than this
+MILE_COL = (250, 200, 40)
+CHUTE_COL = (40, 80, 190)
+MI_GLYPHS = ("1000111011101011000110001", "11111")    # M (5 wide) and I (1 wide), 5 rows each
+
+
+def make_prop_img(kind, var, snow=False, bg="trees", cols=None):
+    """Roadside props drawn by code, lit from the upper left: bush 48x32, rock 40x24, log 64x20, fence 64x36,
+    team tent 64x64 in `cols` (prim, sec), mile marker 24x48 with the mile number, chute barrier 64x40 (with a
+    flag on even `var`)."""
+    rng = random.Random(stable_hash("%s|%d|%s" % (kind, var, bg)))
+    desert = bg == "desert"
+
+    def R(s, c, x, y, w=1, h=1):
+        if w > 0 and h > 0:
+            s.fill(c, (x, y, w, h))
+    if kind == "bush":
+        s = pygame.Surface((48, 32), pygame.SRCALPHA)
+        base = [(132, 140, 96), (150, 150, 104)][var % 2] if desert else [(58, 122, 52), (74, 136, 58), (50, 108, 60)][var % 3]
+        puffs = [(8 + k * 8 + rng.randint(-2, 2), 20 + rng.randint(-4, 3), rng.randint(7, 11)) for k in range(5)]
+        for x, y, r in puffs:
+            pygame.draw.circle(s, shade(base, 0.62), (x + 1, y + 2), r)
+        for x, y, r in puffs:
+            pygame.draw.circle(s, base, (x, y), r - 2)
+        for x, y, r in puffs:
+            pygame.draw.circle(s, shade(base, 1.22), (x - r // 3, y - r // 3), max(2, r // 3))
+        s.fill((0, 0, 0, 0), (0, 30, 48, 2))
+        for _ in range(10):
+            R(s, shade(base, 0.7), rng.randint(6, 40), rng.randint(14, 27), 2, 1)
+        if not desert and var % 4 == 0:
+            for _ in range(5):
+                R(s, (200, 40, 50), rng.randint(8, 38), rng.randint(14, 26), 2, 2)
+        if snow:
+            for x, y, r in puffs:
+                R(s, SNOW_WHITE, x - r // 2, y - r + 2, r, 3)
+        return s
+    if kind == "rock":
+        s = pygame.Surface((40, 24), pygame.SRCALPHA)
+        base = [(138, 134, 128), (120, 116, 112), (150, 140, 124)][var % 3]
+        pts = [(1, 23), (3, 12), (9, 5), (19, 2), (29, 4), (36, 10), (39, 23)]
+        pygame.draw.polygon(s, base, pts)
+        pygame.draw.polygon(s, shade(base, 0.7), [(1, 23), (5, 17), (20, 18), (34, 15), (39, 23)])
+        pygame.draw.polygon(s, shade(base, 1.2), [(4, 12), (9, 6), (19, 3), (16, 10), (8, 14)])
+        px_line(s, shade(base, 0.55), (22, 6), (25, 14), 1)
+        px_line(s, shade(base, 0.55), (25, 14), (30, 17), 1)
+        R(s, shade(base, 0.5), 1, 22, 39, 2)
+        if not desert and not snow:
+            for _ in range(5):
+                R(s, (84, 120, 60), rng.randint(6, 30), rng.randint(5, 9), 3, 1)
+        if snow:
+            pygame.draw.polygon(s, SNOW_WHITE, [(6, 9), (10, 5), (19, 2), (29, 4), (33, 8), (19, 6)])
+        return s
+    if kind == "log":
+        s = pygame.Surface((64, 20), pygame.SRCALPHA)
+        bark = (104, 74, 46)
+        R(s, bark, 2, 4, 54, 15)
+        R(s, shade(bark, 1.2), 2, 4, 54, 3)
+        R(s, shade(bark, 0.68), 2, 15, 54, 4)
+        for x in range(6, 54, 7):
+            R(s, shade(bark, 0.62), x, 6 + (x // 7) % 3, 4, 1)
+        pygame.draw.circle(s, (196, 160, 110), (55, 11), 8)
+        pygame.draw.circle(s, (162, 122, 80), (55, 11), 5)
+        pygame.draw.circle(s, (196, 160, 110), (55, 11), 3)
+        R(s, (120, 86, 54), 55, 11, 1, 1)
+        R(s, SNOW_WHITE if snow else (84, 120, 60), 8, 3, 30, 2)
+        return s
+    if kind == "fence":
+        s = pygame.Surface((64, 36), pygame.SRCALPHA)
+        wood = (150, 112, 70)
+        for y in (8, 20):
+            R(s, wood, 0, y, 64, 5)
+            R(s, shade(wood, 1.2), 0, y, 64, 1)
+            R(s, shade(wood, 0.7), 0, y + 4, 64, 1)
+            if snow:
+                R(s, SNOW_WHITE, 0, y - 1, 64, 2)
+        for x in (3, 55):
+            R(s, wood, x, 2, 6, 34)
+            R(s, shade(wood, 1.2), x, 2, 2, 34)
+            R(s, shade(wood, 0.7), x + 5, 2, 1, 34)
+            R(s, SNOW_WHITE if snow else shade(wood, 1.3), x, 0, 6, 2)
+        return s
+    if kind == "tent":
+        prim, sec = cols or ((200, 40, 40), (240, 240, 240))
+        s = pygame.Surface((64, 64), pygame.SRCALPHA)
+        for x in (6, 56):                                   # legs
+            R(s, (150, 150, 156), x, 24, 3, 40)
+            R(s, (100, 100, 106), x + 2, 24, 1, 40)
+        R(s, shade(prim, 0.45), 8, 26, 48, 4)               # shade under the canopy
+        R(s, (238, 238, 232), 14, 44, 36, 4)                # a table with a cloth
+        R(s, sec, 14, 48, 36, 8)
+        R(s, shade(sec, 0.75), 14, 55, 36, 1)
+        pygame.draw.polygon(s, prim, [(2, 18), (32, 2), (62, 18)])
+        pygame.draw.polygon(s, shade(prim, 1.2), [(2, 18), (32, 2), (24, 18)])
+        px_line(s, sec, (2, 18), (32, 2), 2)
+        px_line(s, sec, (32, 2), (62, 18), 2)
+        R(s, prim, 2, 18, 60, 8)                            # the valance, scalloped in the trim colour
+        R(s, shade(prim, 0.75), 2, 25, 60, 1)
+        for x in range(4, 60, 8):
+            R(s, sec, x, 20, 4, 4)
+        if snow:
+            pygame.draw.polygon(s, SNOW_WHITE, [(8, 15), (32, 3), (56, 15), (32, 7)])
+        return s
+    if kind == "mile":
+        s = pygame.Surface((24, 48), pygame.SRCALPHA)
+        R(s, (120, 90, 60), 10, 20, 4, 28)
+        R(s, (90, 66, 44), 13, 20, 1, 28)
+        R(s, (30, 30, 34), 0, 0, 24, 22)
+        R(s, MILE_COL, 1, 1, 22, 20)
+        R(s, shade(MILE_COL, 1.15), 1, 1, 22, 1)
+        digits = str(var)[-2:]
+        x0 = 12 - (len(digits) * 8 - 2) // 2
+        for k, d in enumerate(digits):
+            g = BIB_GLYPHS[int(d)]
+            for q, b in enumerate(g):
+                if b == "1":
+                    R(s, (26, 26, 30), x0 + k * 8 + (q % 3) * 2, 3 + (q // 3) * 2, 2, 2)
+        for x0, (g, w) in ((8, (MI_GLYPHS[0], 5)), (14, (MI_GLYPHS[1], 1))):
+            for q, b in enumerate(g):
+                if b == "1":
+                    R(s, (26, 26, 30), x0 + q % w, 15 + q // w, 1, 1)
+        if snow:
+            R(s, SNOW_WHITE, 0, 0, 24, 2)
+        return s
+    if kind == "hj_mat":                                # high jump: a landing mat between two uprights and a bar
+        s = pygame.Surface((64, 48), pygame.SRCALPHA)
+        for x in (4, 58):
+            R(s, (200, 200, 208), x, 0, 2, 48)
+            R(s, (130, 130, 138), x + 1, 0, 1, 48)
+            R(s, (60, 60, 66), x - 2, 46, 6, 2)
+        for x in range(6, 58, 8):
+            R(s, (250, 250, 250) if (x // 8) % 2 else (240, 200, 40), x, 12, 8, 2)
+        mat = (36, 84, 196)
+        R(s, mat, 8, 30, 48, 18)
+        R(s, shade(mat, 1.3), 8, 30, 48, 4)
+        R(s, shade(mat, 0.7), 8, 44, 48, 4)
+        R(s, (240, 240, 240), 8, 34, 48, 1)
+        return s
+    if kind == "pv_standards":                          # pole vault: tall standards, a bar, a big pit
+        s = pygame.Surface((48, 96), pygame.SRCALPHA)
+        for x in (5, 41):
+            R(s, (210, 210, 216), x, 0, 3, 80)
+            R(s, (140, 140, 146), x + 2, 0, 1, 80)
+        for x in range(8, 41, 6):
+            R(s, (250, 250, 250) if (x // 6) % 2 else (240, 200, 40), x, 6, 6, 2)
+        pit = (36, 84, 196)
+        R(s, pit, 0, 72, 48, 24)
+        R(s, shade(pit, 1.3), 0, 72, 48, 5)
+        R(s, shade(pit, 0.7), 0, 90, 48, 6)
+        R(s, (240, 240, 240), 0, 78, 48, 1)
+        return s
+    if kind == "shot_ring":                             # shot put: a concrete circle with a white rim and toe board
+        s = pygame.Surface((48, 16), pygame.SRCALPHA)
+        pygame.draw.ellipse(s, (240, 240, 240), (0, 2, 48, 14))
+        pygame.draw.ellipse(s, (150, 150, 150), (2, 4, 44, 10))
+        pygame.draw.ellipse(s, (172, 172, 172), (8, 5, 28, 6))
+        R(s, (245, 245, 245), 16, 0, 16, 3)
+        R(s, (200, 200, 200), 16, 2, 16, 1)
+        return s
+    # chute: a barrier panel along the finish straight, a flag on every other one
+    s = pygame.Surface((64, 40), pygame.SRCALPHA)
+    metal = (176, 176, 182)
+    R(s, metal, 0, 16, 64, 20)
+    R(s, CHUTE_COL, 2, 18, 60, 16)
+    R(s, (240, 240, 240), 2, 24, 60, 4)
+    R(s, shade(metal, 1.15), 0, 16, 64, 1)
+    R(s, shade(metal, 0.7), 0, 35, 64, 1)
+    for x in (4, 54):
+        R(s, (110, 110, 116), x, 36, 6, 4)
+    if var % 2 == 0:
+        R(s, (220, 220, 224), 2, 0, 2, 16)
+        col = [(230, 30, 30), (250, 220, 0)][var // 2 % 2]
+        for y in range(1, 12):
+            R(s, col, 4, y, 7 - abs(y - 6), 1)
+    if snow:
+        R(s, SNOW_WHITE, 0, 15, 64, 2)
+    return s
+
+
+CLOUD_TONES = {"light": ((255, 255, 255), (236, 241, 248), (208, 217, 232), (182, 192, 210)),
+               "dark": ((184, 188, 198), (158, 163, 174), (134, 139, 151), (110, 114, 126))}
+
+
+def make_cloud(seed, tones):
+    """A puffy cloud, 120x40, lit from above: bright crowns, two middle tones and a flat shaded underside."""
     rng = random.Random(seed)
-    s = pygame.Surface((60, 20), pygame.SRCALPHA)
-    for _ in range(7):
-        x, y, r = rng.randint(8, 52), rng.randint(8, 14), rng.randint(5, 9)
-        pygame.draw.circle(s, (250, 250, 252, 220), (x, y), r)
+    s = pygame.Surface((120, 40), pygame.SRCALPHA)
+    n = 6 + seed % 3
+    puffs = []
+    for k in range(n):
+        r = rng.randint(9, 15) if 0 < k < n - 1 else rng.randint(6, 9)
+        puffs.append((18 + k * 84 // (n - 1) + rng.randint(-4, 4), 34 - r + rng.randint(0, 4), r))
+    top, lit, mid, base = tones
+    for x, y, r in puffs:
+        pygame.draw.circle(s, base, (x, y), r)
+    for x, y, r in puffs:
+        pygame.draw.circle(s, mid, (x - 1, y - 2), r - 2)
+    for x, y, r in puffs:
+        if r > 6:
+            pygame.draw.circle(s, lit, (x - 2, y - 4), r - 4)
+    for x, y, r in puffs:
+        if r > 9:
+            pygame.draw.circle(s, top, (x - 3, y - 6), r - 7)
+    s.fill((0, 0, 0, 0), (0, 36, 120, 4))
     return s
+
+
+def snap_h(h):
+    """A sprite's on-screen height in steps: 1 px below 48, then 2, 4 and 8 px above 48, 96 and 192, so scaled
+    copies are reused (in the browser each new size is a new canvas)."""
+    h = int(h)
+    if h < 48:
+        return h
+    return h & (~1 if h < 96 else ~3 if h < 192 else ~7)
 
 
 def blit_clip(S, img, x, bottom, clip):
@@ -3718,25 +4559,47 @@ class Render:
         key = (id(im), w, h)
         r = self.scache.get(key)
         if r is None:
-            if len(self.scache) > 6000:
-                self.scache.clear()
+            if len(self.scache) > 6000 or self.scache_px + w * h > SCALED_CACHE_PX:
+                self.drop_scaled()
             r = pygame.transform.scale(im, (w, h))
             self.scache[key] = r
+            self.scache_px += w * h
         return r
+
+    def drop_scaled(self):
+        self.scache.clear()
+        self.scache_px = 0
 
     def runner_img(self, r, frame, h_px=48.0):
         style = r.style or hair_style(r.name, r.female)
-        small = h_px < LOD_PX
-        key = ("run", r.prim, r.sec, r.skin, r.hair, r.shoe, frame, r.female, style, small)
+        level = runner_level(h_px)
+        key = ("run", r.prim, r.sec, r.skin, r.hair, r.shoe, frame, r.female, style, level)
         im = self.rcache.get(key)
         if im is None:
-            if len(self.rcache) >= RUN_CACHE_MAX:     # a race holds ~800-2300; drop older races' runners
-                self.rcache.clear()
-                self.scache.clear()                   # scaled copies are keyed by id() of these sprites
-            make = make_runner_small if small else make_runner_img
-            im = make(r.prim, r.sec, SKINS[r.skin], HAIRS[r.hair], SHOES[r.shoe], frame, r.female, style)
+            w, h = RUN_SIZE[level]
+            if len(self.rcache) >= RUN_CACHE_MAX or self.rcache_px + w * h > RUN_CACHE_PX:
+                self.rcache.clear()                   # a race holds ~800-2300; drop older races' runners
+                self.rcache_px = 0
+                self.drop_scaled()                    # scaled copies are keyed by id() of these sprites
+            im = RUN_MAKERS[level](r.prim, r.sec, SKINS[r.skin], HAIRS[r.hair], SHOES[r.shoe], frame, r.female, style)
             self.rcache[key] = im
+            self.rcache_px += w * h
         return im
+
+    def bib_img(self, num):
+        return self.img(("bib", num), lambda: make_bib_digits(num))
+
+    def draw_bib(self, S, race, r, sx, sy, h_px, frame, clip):
+        """The bib number on a near runner, placed on the bib of the 48x96 sprite as blit_world scaled it."""
+        im = self.bib_img(bib_number(race, r))
+        h = snap_h(h_px)
+        k = h / 96.0
+        w = max(1, int(48 * h / 96))
+        bx, by, bw = BIB_AT
+        dw, dh = max(1, int(im.get_width() * k)), max(1, int(im.get_height() * k))
+        x = int(sx - w / 2) + (bx + (bw - im.get_width()) / 2.0) * k
+        y = int(sy - h) + (by + RUN_BOB[run_pose(frame)]) * k
+        blit_clip(S, self.scaled(im, dw, dh), x + dw / 2.0, y + dh, clip)
 
     # ------------------------------------------------------------ logos (original pixel badges)
     def badge(self, name, size=28):
@@ -3778,88 +4641,111 @@ class Render:
         S.fill(tuple(colors[1]), (x + w, y, max(2, w // 3), h))
 
     # ------------------------------------------------------------ race view
-    def draw_crowd(self, s, rng, y0, y1, frame, fill=0.8):
-        """Rows of tiny people (2x2 head over a 3x3 body, one every 3-4 px), back rows first; in frame k a
-        seeded quarter of them have their arms up."""
+    def draw_crowd(self, s, rng, y0, y1, frame, fill=0.8, aisle=None):
+        """Rows of seated people every 8 px, back rows first, at twice the old detail: a 4x4 head with hair over a
+        6x6 shirt shaded on the right, in front of a concrete step with a bench (SEAT_COL). In frame k a seeded
+        quarter of them have their arms up; the generator is used the same way in every frame, so only arms move.
+        `aisle(x)` is true where the stairs run: nobody sits there."""
         W = s.get_width()
         skins = SKINS + [(120, 80, 60)]
-        for y in range(y0, y1 - 4, 4):
-            x = rng.randint(0, 2)
-            while x < W - 3:
+        for y in range(y0, y1 - 7, 8):
+            s.fill(STEP_COL, (0, y, W, 8))
+            s.fill(SEAT_COL, (0, y + 6, W, 2))
+            x = rng.randint(0, 3)
+            while x < W - 6:
                 here = rng.random() < fill
-                skin, shirt, group, step = rng.choice(skins), rng.choice(JERSEYS), rng.randrange(4), rng.choice((3, 4))
-                if here:
-                    s.fill(shirt, (x, y + 2, 3, 3))
-                    s.fill(skin, (x + 1 if step == 4 else x, y, 2, 2))
+                skin, shirt, hair = rng.choice(skins), rng.choice(JERSEYS), rng.choice(HAIRS)
+                group, step = rng.randrange(4), rng.choice((7, 8, 9))
+                if here and not (aisle and (aisle(x) or aisle(x + 5))):
+                    s.fill(shirt, (x, y + 4, 6, 6))
+                    s.fill(shade(shirt, 0.72), (x + 4, y + 4, 2, 6))
+                    s.fill(skin, (x + 1, y, 4, 4))
+                    s.fill(hair, (x + 1, y, 4, 1))
                     if group == frame:
-                        s.fill(skin, (x - 1, y - 1, 1, 2))
-                        s.fill(skin, (x + 3, y - 1, 1, 2))
+                        s.fill(skin, (x - 1, y - 2, 2, 5))
+                        s.fill(skin, (x + 5, y - 2, 2, 5))
                 x += step
 
     def make_bg_layer(self, bg, frame=0):
-        W, H = 640, 46
+        """The band behind the track, 1280x92, drawn at full size: stands with seat rows, aisles and a front
+        railing, the crowd (arms up by frame), banners and flags along the top, light towers outdoors; the indoor
+        arena has dark walls, hanging banners and a light band. XC backgrounds use make_hill_layers."""
+        W, H = 1280, 92
         s = pygame.Surface((W, H), pygame.SRCALPHA)
         rng = random.Random(stable_hash(bg))
-        if bg == "arena":                       # indoor: dark walls, banners, a light band, packed stands
+        if bg == "arena":
             s.fill((46, 48, 60), (0, 0, W, H))
-            s.fill((200, 200, 185), (0, 6, W, 2))
-            for x in range(10, W, 64):
+            s.fill((60, 62, 76), (0, 0, W, 10))
+            s.fill((200, 200, 185), (0, 12, W, 4))
+            s.fill((150, 150, 140), (0, 16, W, 1))
+            for x in range(20, W, 128):                     # hanging banners
                 col = rng.choice(JERSEYS)
-                s.fill(col, (x, 10, 12, 14))
-                s.fill((240, 240, 240), (x, 24, 12, 2))
-            s.fill((36, 38, 48), (0, H - 18, W, 16))
-            self.draw_crowd(s, rng, H - 18, H - 2, frame, 0.85)
-            s.fill((90, 92, 100), (0, H - 2, W, 2))
+                s.fill((90, 92, 104), (x + 11, 17, 2, 3))
+                s.fill(col, (x, 20, 24, 26))
+                s.fill(shade(col, 1.2), (x, 20, 2, 26))
+                s.fill(shade(col, 0.7), (x + 22, 20, 2, 26))
+                s.fill((240, 240, 240), (x, 38, 24, 3))
+                for k in range(0, 24, 6):
+                    s.fill(col, (x + k, 46, 4, 2))
+            s.fill((36, 38, 48), (0, H - 44, W, 36))
+            self.draw_crowd(s, rng, H - 42, H - 8, frame, 0.85)
+            s.fill(RAIL_COL, (0, H - 8, W, 2))
+            s.fill((90, 92, 100), (0, H - 6, W, 6))
             return s
-        if bg in ("stadium", "hayward"):
-            tall = 40 if bg == "hayward" else 26
-            s.fill((90, 95, 105), (0, H - tall, W, tall))
-            for y in range(H - tall + 4, H - 2, 4):
-                s.fill((78, 82, 92), (0, y + 3, W, 1))
-            self.draw_crowd(s, rng, H - tall + 2, H - 1, frame, 0.75)
-            if bg == "hayward":
-                s.fill((70, 70, 80), (0, H - tall - 4, W, 4))
-                s.fill((110, 110, 120), (300, 0, 14, H - tall))
-                s.fill((200, 200, 205), (296, 0, 22, 6))
-            for x in (60, 250, 430, 600):
-                s.fill((140, 140, 150), (x, 2, 3, H - tall))
-                s.fill((250, 250, 220), (x - 4, 0, 11, 4))
-            return s
-        if bg == "mountain":
-            pts = [(0, H)]
-            x = 0
-            while x <= W:
-                pts.append((x, rng.randint(2, 26)))
-                x += rng.randint(20, 50)
-            pts += [(W, H)]
-            pygame.draw.polygon(s, (110, 120, 150), pts)
-            for (x, yy) in pts[1:-1]:
-                if yy < 12:
-                    pygame.draw.polygon(s, (240, 240, 250), [(x, yy), (x - 6, yy + 7), (x + 6, yy + 7)])
-        elif bg == "desert":
-            for _ in range(6):
-                x, w, h = rng.randint(0, W - 80), rng.randint(40, 110), rng.randint(10, 26)
-                s.fill((190, 120, 80), (x, H - h - 8, w, h + 8))
-                s.fill((210, 150, 100), (x, H - h - 8, w, 3))
-        elif bg == "ocean":
-            for k in range(0, W, 4):
-                h = 18 + 14 * math.sin(k * 0.018) + 6 * math.sin(k * 0.05)
-                s.fill((50, 110, 70), (k, int(H - 10 - h), 4, int(h) + 10))
-            s.fill((40, 110, 190), (0, H - 10, W, 6))
+        if bg not in ("stadium", "hayward"):
+            raise ValueError("make_bg_layer draws stadiums only: %s" % bg)
+        tall = (40 if bg == "hayward" else 26) * RS
+        top = H - tall
+        s.fill((96, 100, 112), (0, top, W, tall))
+
+        def aisle(x):
+            return (x - AISLE_X0) % AISLE_GAP < AISLE_W
+        self.draw_crowd(s, rng, top, H - 8, frame, 0.75, aisle)
+        for a in range(AISLE_X0, W, AISLE_GAP):             # stairs up through the stands
+            s.fill(AISLE_COL, (a, top, AISLE_W, H - 8 - top))
+            for y in range(top + 7, H - 8, 8):
+                s.fill(shade(AISLE_COL, 0.8), (a, y, AISLE_W, 1))
+            s.fill((150, 150, 158), (a - 1, top, 1, H - 8 - top))
+            s.fill((150, 150, 158), (a + AISLE_W, top, 1, H - 8 - top))
+        s.fill(RAIL_COL, (0, H - 8, W, 2))                   # the front railing on its posts, over a wall
+        for x in range(0, W, 16):
+            s.fill(shade(RAIL_COL, 0.7), (x, H - 6, 2, 3))
+        s.fill((84, 88, 100), (0, H - 3, W, 3))
+        s.fill((70, 72, 82), (0, top - 2, W, 2))             # the back rail
+        if bg == "hayward":                                  # a roof over the stands and a tall tower
+            s.fill((62, 62, 72), (0, top - 10, W, 8))
+            s.fill((90, 90, 100), (0, top - 3, W, 1))
+            for x in range(40, W, 160):
+                s.fill((80, 80, 90), (x, top - 2, 3, 6))
+            s.fill((110, 110, 120), (600, 0, 28, top - 10))
+            s.fill((140, 140, 150), (600, 0, 4, top - 10))
+            s.fill((200, 200, 205), (592, 0, 44, 10))
+            s.fill((150, 150, 158), (592, 9, 44, 2))
         else:
-            far = (120, 150, 170) if bg in ("hills", "plains") else (80, 120, 110)
-            for k in range(0, W, 4):
-                h = (8 if bg == "plains" else 20) + 6 * math.sin(k * 0.021) + 4 * math.sin(k * 0.07)
-                s.fill(far, (k, int(H - 8 - h), 4, int(h) + 8))
-        for k in range(0, W, 3):
-            h = 3 + (stable_hash(k + len(bg)) % 5)
-            s.fill((40, 85, 50) if bg != "desert" else (110, 120, 70), (k, H - 4 - h, 3, h + 4))
+            for x in range(AISLE_X0 + 40, W, AISLE_GAP):     # banners on the back rail, flags above
+                col = rng.choice(JERSEYS)
+                s.fill(col, (x, top - 12, 40, 10))
+                s.fill((245, 245, 245), (x, top - 12, 40, 2))
+                s.fill(shade(col, 0.7), (x, top - 4, 40, 2))
+                fx, fc = x + 60, rng.choice(JERSEYS)
+                s.fill((200, 200, 205), (fx, top - 30, 2, 28))
+                for y in range(1, 12):
+                    s.fill(fc if y < 6 else shade(fc, 0.8), (fx + 2, top - 30 + y, 12 - abs(y - 6) * 2, 1))
+        head = 0 if bg == "hayward" else 2
+        for x in (120, 500, 900, 1200):                      # light towers: a pole and a bank of lamps
+            if bg != "hayward":
+                s.fill((140, 140, 150), (x + 8, head + 12, 4, top - head - 14))
+                s.fill((170, 170, 180), (x + 8, head + 12, 1, top - head - 14))
+            s.fill((58, 58, 66), (x, head, 20, 12))
+            for cy in range(head + 1, head + 11, 4):
+                for cx in range(x + 1, x + 19, 5):
+                    s.fill(LIGHT_COL, (cx, cy, 4, 3))
         return s
 
     def make_sky(self, kind):
-        """LOW_W x (HORIZON + 10) gradient in SKY_BANDS colours with a 2x2 ordered dither between bands;
+        """LOW_W x (HORIZON + 10) gradient in SKY_BANDS colours with a 4x4 ordered dither between bands;
         a warm glow toward the horizon on sunny and hot days."""
-        H = HORIZON + 10
+        H = HORIZON + 10 * RS
         top, bot = self.sky_colors(kind)
         glow = SKY_GLOW.get(kind)
         n = SKY_BANDS
@@ -3872,73 +4758,168 @@ class Render:
                 c = [lerp(c[k], glow[k], g) for k in range(3)]
             return tuple(int(v) for v in c)
         cols = [band(i) for i in range(n)]
-        strip = pygame.Surface((2, H))
-        bayer = ((0.125, 0.625), (0.875, 0.375))
+        strip = pygame.Surface((4, H))
         for y in range(H):
             t = y / (H - 1) * (n - 1)
             i = min(n - 2, int(t))
             f = t - i
-            for x in range(2):
-                strip.fill(cols[i + 1] if f > bayer[y % 2][x] else cols[i], (x, y, 1, 1))
+            for x in range(4):
+                strip.fill(cols[i + 1] if f > (BAYER4[y % 4][x] + 0.5) / 16 else cols[i], (x, y, 1, 1))
         s = pygame.Surface((LOW_W, H))
-        for x in range(0, LOW_W, 2):
+        for x in range(0, LOW_W, 4):
             s.blit(strip, (x, 0))
         return s
 
     def make_hill_layers(self, bg, kind):
-        """Far-to-near (surface, parallax) layers, 640 x 46; the far ones fade toward the sky's bottom colour."""
-        W, H = 640, 46
-        rng = random.Random(stable_hash(bg))
+        """Far-to-near (surface 1280x92, parallax) layers, three or four per background (rolling greens,
+        mountain peaks with snow caps, desert mesas, an ocean shore), each hazier toward the sky's bottom colour
+        the farther it is; the farthest carries a tree line. Ridges repeat every 1280 px, so the layers tile."""
+        W, H, TAU = 2 * LOW_W, 92, 2 * math.pi
+        rng = random.Random(stable_hash("hills|" + bg))
         sky = self.sky_colors(kind)[1]
+        snow = kind == "snow"
 
         def haze(c, a):
+            if snow:                                   # snow whitens the land before the haze
+                c = tuple(lerp(c[k], 236, 0.45) for k in range(3))
             return tuple(int(lerp(c[k], sky[k], a)) for k in range(3))
 
-        def ridge(s, col, base_h, amp1, f1, amp2, f2, ph, step=2):
-            for k in range(0, W, step):
-                h = base_h + amp1 * math.sin(k * f1 + ph) + amp2 * math.sin(k * f2 + ph * 2)
-                s.fill(col, (k, int(H - h), step, int(h)))
-                s.fill(shade(col, 1.08), (k, int(H - h), step, 1))
-        far = pygame.Surface((W, H), pygame.SRCALPHA)
-        mid = pygame.Surface((W, H), pygame.SRCALPHA)
-        near = pygame.Surface((W, H), pygame.SRCALPHA)
+        def heights(base, waves):
+            return [base + sum(a * math.sin(TAU * n * x / W + ph) for a, n, ph in waves) for x in range(0, W + 2, 2)]
+
+        def ridge(s, col, hs):
+            pts = [(0, H)] + [(2 * i, int(H - h)) for i, h in enumerate(hs)] + [(W, H)]
+            pygame.draw.polygon(s, col, pts)
+            pygame.draw.lines(s, shade(col, 1.1), False, pts[1:-1], 2)
+
+        def trees(s, col, hs, lo, hi, gap, pine, where=None, lightk=1.0):
+            """Overlapping tree crowns along a ridge, lo..hi px tall, one every gap..gap+3 px, lit on their left
+            halves (less so far away: lightk)."""
+            n = len(hs)
+            crown, left = [0.0] * n, [True] * n
+            x = rng.randint(0, gap)
+            while x < W:
+                if where is None or where(x):
+                    h = rng.uniform(lo, hi)
+                    r = max(2.5, h * (0.7 if pine else 1.1) + 1)
+                    for i in range(max(0, int((x - r) // 2)), min(n, int((x + r) // 2) + 1)):
+                        d = abs(2 * i + 1 - x) / r
+                        if d < 1:
+                            v = h * ((1 - d) if pine else math.sqrt(1 - d * d))
+                            if v > crown[i]:
+                                crown[i], left[i] = v, 2 * i + 1 < x
+                x += rng.randint(gap, gap + 3)
+            lit, dark = shade(col, 1 + 0.18 * lightk), shade(col, 1 - 0.18 * lightk)
+            for i, v in enumerate(crown):
+                if v >= 1 and 2 * i < W:
+                    top = int(H - hs[i] - v)
+                    s.fill(lit if left[i] else dark, (2 * i, top, 2, int(v) + 3))
+
+        def layer():
+            return pygame.Surface((W, H), pygame.SRCALPHA)
+        far, l1, l2, near = layer(), layer(), layer(), layer()
         if bg == "mountain":
-            pts = [(0, H)]
-            x = 0
-            while x <= W:
-                pts.append((x, rng.randint(2, 26)))
-                x += rng.randint(20, 50)
-            pts += [(W, H)]
-            pygame.draw.polygon(far, haze((110, 120, 150), 0.55), pts)
-            for (x, yy) in pts[1:-1]:
-                if yy < 12:
-                    pygame.draw.polygon(far, haze((240, 240, 250), 0.55), [(x, yy), (x - 6, yy + 7), (x + 6, yy + 7)])
-            ridge(mid, haze((70, 100, 105), 0.3), 16, 5, 0.017, 3, 0.061, 1.3)
+            pts, peaks, x = [(0, H)], [], -20
+            while x <= W + 40:
+                py = H - rng.randint(54, 86)
+                pts.append((x, py))
+                x += rng.randint(30, 60)
+                vy = H - rng.randint(30, 40)
+                peaks.append((pts[-1], (x, vy)))
+                pts.append((x, vy))
+                x += rng.randint(24, 40)
+                pts.append((x, vy + rng.randint(-2, 2)))
+                x += rng.randint(30, 60)
+            pts.append((W, H))
+            pygame.draw.polygon(far, haze((112, 122, 152), 0.6), pts)
+            for (px, py), (vx, vy) in peaks:            # shaded right faces and snow caps
+                pygame.draw.polygon(far, haze((92, 100, 132), 0.6), [(px, py), (vx, vy), (vx, H), (px, H)])
+                pygame.draw.polygon(far, haze((240, 242, 250), 0.55),
+                                    [(px, py), (px - 11, py + 15), (px - 5, py + 11), (px, py + 17), (px + 5, py + 12),
+                                     (px + 10, py + 15)])
+            hs = heights(46, ((4, 3, 0.5), (2, 9, 1.7)))
+            ridge(far, haze((70, 105, 100), 0.55), hs)
+            trees(far, haze((60, 95, 85), 0.55), hs, 2, 4, 3, True, lightk=0.0)
+            hs = heights(40, ((6, 2, 2.2), (3, 7, 0.9)))
+            ridge(l1, haze((70, 100, 105), 0.4), hs)
+            trees(l1, haze((56, 90, 84), 0.4), hs, 3, 6, 4, True, lightk=0.6)
+            hs = heights(30, ((5, 3, 1.1), (3, 8, 2.6)))
+            ridge(l2, haze((62, 108, 82), 0.2), hs)
+            trees(l2, haze((48, 92, 66), 0.2), hs, 5, 10, 6, True, lambda x: math.sin(TAU * 4 * x / W) > -0.2)
+            layers = [(far, 0.15), (l1, 0.35), (l2, 0.6), (near, 1.0)]
         elif bg == "desert":
-            for _ in range(6):
-                x, w, h = rng.randint(0, W - 80), rng.randint(40, 110), rng.randint(10, 26)
-                far.fill(haze((190, 120, 80), 0.55), (x, H - h - 8, w, h + 8))
-                far.fill(haze((210, 150, 100), 0.55), (x, H - h - 8, w, 3))
-            for _ in range(4):
-                x, w, h = rng.randint(0, W - 60), rng.randint(30, 70), rng.randint(6, 14)
-                mid.fill(haze((170, 100, 64), 0.3), (x, H - h - 4, w, h + 4))
-                mid.fill(haze((200, 135, 90), 0.3), (x, H - h - 4, w, 2))
+            hs = heights(40, ((4, 3, 0.2), (2, 8, 1.3)))
+            ridge(far, haze((176, 138, 104), 0.6), hs)
+            trees(far, haze((150, 140, 95), 0.6), hs, 2, 3, 4, False, lightk=0.0)
+            for _ in range(4):                           # mesas: flat tops, lit edge, shaded right face
+                x, w, h = rng.randint(0, W - 160), rng.randint(60, 160), rng.randint(52, 76)
+                far.fill(haze((190, 120, 80), 0.55), (x, H - h, w, h))
+                far.fill(haze((216, 158, 108), 0.55), (x, H - h, w, 3))
+                far.fill(haze((160, 98, 66), 0.55), (x + w - w // 5, H - h + 3, w // 5, h - 3))
+            hs = heights(28, ((3, 4, 0.9),))
+            ridge(l1, haze((186, 132, 92), 0.3), hs)
+            for _ in range(5):                           # nearer buttes with rock bands
+                x, w, h = rng.randint(0, W - 110), rng.randint(40, 110), rng.randint(32, 50)
+                l1.fill(haze((182, 108, 70), 0.3), (x, H - h - 6, w, h + 6))
+                for y in range(H - h, H - 6, 6):
+                    l1.fill(haze((160, 92, 60), 0.3), (x, y, w, 2))
+                l1.fill(haze((208, 140, 96), 0.3), (x, H - h - 6, w, 2))
+                l1.fill(haze((150, 88, 58), 0.3), (x + w - w // 4, H - h - 4, w // 4, h + 4))
+            hs = heights(22, ((2, 5, 0.3),))
+            ridge(near, (150, 132, 84) if not snow else (210, 210, 205), hs)
+            trees(near, (110, 120, 70), hs, 3, 8, 7, False)
+            for _ in range(12):                          # saguaros
+                x = rng.randint(4, W - 8)
+                h = rng.randint(12, 18)
+                base = int(H - hs[x // 2])
+                near.fill((70, 110, 60), (x, base - h, 3, h))
+                near.fill((96, 140, 80), (x, base - h, 1, h))
+                near.fill((70, 110, 60), (x - 3, base - h + 5, 3, 2))
+                near.fill((70, 110, 60), (x - 3, base - h + 2, 2, 4))
+                near.fill((70, 110, 60), (x + 3, base - h + 7, 3, 2))
+                near.fill((70, 110, 60), (x + 4, base - h + 4, 2, 4))
+            layers = [(far, 0.2), (l1, 0.45), (near, 1.0)]
         elif bg == "ocean":
-            ridge(far, haze((60, 115, 85), 0.55), 26, 8, 0.012, 4, 0.04, 0.7)
-            ridge(mid, haze((50, 105, 70), 0.3), 18, 9, 0.018, 5, 0.05, 2.1, 4)
-            mid.fill(haze((40, 110, 190), 0.3), (0, H - 10, W, 6))
-            mid.fill(haze((200, 225, 245), 0.3), (0, H - 10, W, 1))
-        else:
+            hs = heights(60, ((10, 2, 0.7), (5, 6, 1.9)))
+            ridge(far, haze((70, 120, 92), 0.6), hs)
+            trees(far, haze((60, 108, 82), 0.6), hs, 2, 4, 3, False, lightk=0.0)
+            hs = heights(50, ((8, 3, 2.1), (4, 7, 0.5)))
+            ridge(l1, haze((56, 108, 74), 0.32), hs)
+            trees(l1, haze((46, 96, 64), 0.32), hs, 3, 7, 5, False, lambda x: math.sin(TAU * 3 * x / W + 1.0) > 0.2,
+                  lightk=0.6)
+            l1.fill(haze((40, 110, 190), 0.3), (0, H - 44, W, 16))          # the bay
+            for _ in range(90):
+                l1.fill(haze((200, 225, 245), 0.3), (rng.randint(0, W - 8), rng.randint(H - 43, H - 30), rng.randint(3, 8), 1))
+            l1.fill((236, 242, 246), (0, H - 28, W, 1))                    # foam
+            l1.fill(haze((222, 206, 160), 0.3), (0, H - 27, W, 27))         # sand
+            hs = heights(24, ((2, 4, 0.1), (1, 11, 0.5)))
+            ridge(near, (196, 182, 130) if not snow else (220, 220, 214), hs)
+            trees(near, (96, 140, 72), hs, 3, 9, 5, True)
+            layers = [(far, 0.2), (l1, 0.4), (near, 1.0)]
+        else:                                           # rolling greens: trees, hills, plains
+            hb = 16 if bg == "plains" else 40
             far_c = (120, 150, 170) if bg in ("hills", "plains") else (80, 120, 110)
-            hb = 8 if bg == "plains" else 20
-            ridge(far, haze(far_c, 0.55), hb + 10, 7, 0.013, 4, 0.05, 0.4)
-            ridge(mid, haze((70, 120, 80), 0.3), hb + 2, 6, 0.021, 4, 0.07, 1.9)
-        nc = (40, 85, 50) if bg != "desert" else (110, 120, 70)
-        for k in range(0, W, 3):
-            h = 3 + (stable_hash(k + len(bg)) % 5)
-            near.fill(nc, (k, H - 4 - h, 3, h + 4))
-            near.fill(shade(nc, 1.2), (k, H - 4 - h, 1, 1))
-        return [(far, 0.35), (mid, 0.6), (near, 1.0)]
+            hs = heights(hb + 20, ((12, 2, 0.4), (6, 5, 1.1), (3, 11, 2.0)))
+            ridge(far, haze(far_c, 0.6), hs)
+            trees(far, haze(shade(far_c, 0.85), 0.6), hs, 2, 4, 3, bg == "trees", lightk=0.0)
+            hs = heights(hb + 6, ((10, 3, 1.9), (5, 7, 0.3)))
+            ridge(l1, haze((90, 135, 100), 0.42), hs)
+            trees(l1, haze((70, 118, 84), 0.42), hs, 3, 6, 4, bg == "trees",
+                  None if bg == "trees" else (lambda x: math.sin(TAU * 5 * x / W + 0.7) > 0.25), lightk=0.6)
+            hs = heights(max(30, hb - 4), ((6, 4, 2.6), (3, 9, 0.8)))
+            ridge(l2, haze((70, 120, 80), 0.22), hs)
+            trees(l2, haze((54, 104, 64), 0.22), hs, 5, 10, 6 if bg != "plains" else 12, bg == "trees",
+                  lambda x: math.sin(TAU * 6 * x / W + 2.0) > (-0.5 if bg == "trees" else 0.3))
+            layers = [(far, 0.2), (l1, 0.35), (l2, 0.6), (near, 1.0)]
+        if bg != "desert" and bg != "ocean":            # the near tree line
+            nc = haze((40, 85, 50), 0.0)
+            hs = heights(22, ((2, 3, 0.2), (1, 13, 1.0)))
+            ridge(near, nc, hs)
+            lo, hi = (6, 14) if bg == "plains" else (10, 22)
+            trees(near, nc, hs, lo, hi, 9 if bg == "plains" else 6, True)
+            if bg != "trees":
+                trees(near, shade(nc, 1.08), hs, lo, hi - 4, 11, False)
+        return layers
 
     def title_layers(self):
         """Three 640-wide title-screen hill layers, far to near; each tiles seamlessly and the far ones fade into the sky."""
@@ -4076,27 +5057,29 @@ class Render:
         S.blit(self.img(("sky", wx["kind"]), lambda: self.make_sky(wx["kind"])), (0, 0))
         if wx["kind"] == "indoor":            # arena roof: rows of lights instead of sun and clouds
             for row, (y, w) in enumerate(((8, 10), (20, 14), (34, 18))):
-                gap = 44 + row * 16
-                off = int(race.parallax * (0.2 + row * 0.15)) % gap
+                gap = (44 + row * 16) * RS
+                off = int(race.parallax * (0.2 + row * 0.15) * RS) % gap
                 for x in range(-off, LOW_W + gap, gap):
-                    S.fill((235, 235, 210), (x, y, w, 2))
-                    S.fill((120, 120, 110), (x, y + 2, w, 1))
+                    S.fill((235, 235, 210), (x, y * RS, w * RS, 2 * RS))
+                    S.fill((120, 120, 110), (x, (y + 2) * RS, w * RS, RS))
             ncl = 0
         elif wx["kind"] in ("sunny", "hot", "windy", "cloudy"):
-            sx = int(250 - race.parallax * 0.05) % 360 - 20
+            sx, sy = (int(250 - race.parallax * 0.05) % 360 - 20) * RS, 18 * RS
             glow = 1.0 + 0.1 * math.sin(self.t * 2)
-            pygame.draw.circle(S, (255, 245, 200), (sx, 18), int(9 * glow))
-            pygame.draw.circle(S, (255, 255, 235), (sx, 18), 6)
+            top, bot = self.sky_colors(wx["kind"])
+            here = [lerp(top[k], bot[k], sy / float(HORIZON + 10 * RS)) for k in range(3)]
+            for r, a in ((15, 0.22), (12, 0.48)):          # glow rings fading into the sky
+                pygame.draw.circle(S, tuple(int(lerp(here[k], SUN_COL[k], a)) for k in range(3)), (sx, sy), r * RS)
+            pygame.draw.circle(S, SUN_COL, (sx, sy), int(9 * glow * RS))
+            pygame.draw.circle(S, (255, 255, 235), (sx, sy), 6 * RS)
         ncl = {"sunny": 2, "hot": 1, "cloudy": 6, "overcast": 10, "rain": 9, "storm": 12, "snow": 8,
                "fog": 4, "windy": 5, "indoor": 0}[wx["kind"]]
         spd = 2 + wx["wind"] * 2.5
         dark = wx["kind"] in ("rain", "storm", "overcast", "snow")
         for k in range(ncl):
-            cl = self.img(("cloud", k % 5), lambda: make_cloud(k % 5))
-            x = (k * 97 + self.t * spd * (1 + k % 3 * 0.3) - race.parallax * 0.3) % 420 - 60
-            y = 4 + (k * 13) % 40
-            if dark:
-                cl = self.img(("dcloud", k % 5), lambda: self.tint(cl, (120, 125, 135)))
+            cl = self.img(("cloud", k % 5, dark), lambda: make_cloud(k % 5, CLOUD_TONES["dark" if dark else "light"]))
+            x = ((k * 97 + self.t * spd * (1 + k % 3 * 0.3) - race.parallax * 0.3) % 420 - 60) * RS
+            y = (4 + (k * 13) % 40) * RS
             S.blit(cl, (int(x), int(y)))
         bg = race.c.bg
         if bg in ("stadium", "hayward", "arena"):
@@ -4105,36 +5088,42 @@ class Render:
         else:
             layers = self.img(("hills", bg, wx["kind"]), lambda: self.make_hill_layers(bg, wx["kind"]))
         for layer, fac in layers:
-            off = int(race.parallax * fac) % layer.get_width()
-            y = HORIZON + 8 - layer.get_height()
+            off = int(race.parallax * fac * RS) % layer.get_width()
+            y = HORIZON + 8 * RS - layer.get_height()
             S.blit(layer, (-off, y))
             S.blit(layer, (layer.get_width() - off, y))
         if bg in ("stadium", "hayward"):            # the board stands on the back of the stands, scrolling with them
-            tall = 40 if bg == "hayward" else 26
-            by = HORIZON + 8 - tall - SB_H - 2
-            for bx in (SB_LAYER_X - off, SB_LAYER_X - off + 640):
+            tall = (40 if bg == "hayward" else 26) * RS
+            by = HORIZON + 8 * RS - tall - SB_H - 2 * RS
+            for bx in (SB_LAYER_X - off, SB_LAYER_X - off + 640 * RS):
                 if -SB_W < bx < LOW_W:
-                    S.fill((70, 70, 78), (bx + 8, by + SB_H, 2, 4))
-                    S.fill((70, 70, 78), (bx + SB_W - 10, by + SB_H, 2, 4))
+                    S.fill((70, 70, 78), (bx + 8 * RS, by + SB_H, 2 * RS, 4 * RS))
+                    S.fill((70, 70, 78), (bx + SB_W - 10 * RS, by + SB_H, 2 * RS, 4 * RS))
                     self.draw_scoreboard(S, race, bx, by)
         elif bg == "arena":                          # hangs from the roof at the top centre
-            bx, by = LOW_W // 2 - SB_W // 2, 13
-            S.fill((70, 70, 78), (bx + 10, 0, 1, by))
-            S.fill((70, 70, 78), (bx + SB_W - 11, 0, 1, by))
+            bx, by = LOW_W // 2 - SB_W // 2, 13 * RS
+            S.fill((70, 70, 78), (bx + 10 * RS, 0, RS, by))
+            S.fill((70, 70, 78), (bx + SB_W - 11 * RS, 0, RS, by))
             self.draw_scoreboard(S, race, bx, by)
         if wx["kind"] == "fog":
             S.blit(self.img(("fogband",), self.make_fog_band), (0, 0))
 
-    def tint(self, im, col):
-        s = im.copy()
-        s.fill((col[0], col[1], col[2], 255), special_flags=pygame.BLEND_RGBA_MULT)
-        return s
-
     def make_fog_band(self):
+        """Fog over the horizon in layers: a soft band, then three drifting wisps of different thickness and tone,
+        each on its own layer so they blend. Built once; drawn with one blit."""
         s = pygame.Surface((LOW_W, LOW_H), pygame.SRCALPHA)
-        for y in range(0, LOW_H, 2):
-            a = int(clamp(200 - abs(y - HORIZON - 4) * 4.5, 0, 200))
-            s.fill((205, 207, 210, a), (0, y, LOW_W, 2))
+        for y in range(0, LOW_H, RS):
+            a = int(clamp(190 - abs(y - HORIZON - 4 * RS) * 4.0 / RS, 0, 190))
+            s.fill((205, 207, 210, a), (0, y, LOW_W, RS))
+        for k, (yc, th, a, col) in enumerate(((HORIZON - 12 * RS, 5 * RS, 70, (216, 218, 221)),
+                                              (HORIZON + 8 * RS, 8 * RS, 90, (196, 199, 203)),
+                                              (HORIZON + 26 * RS, 5 * RS, 60, (210, 212, 215)))):
+            layer = pygame.Surface((LOW_W, LOW_H), pygame.SRCALPHA)
+            for x in range(0, LOW_W, 2 * RS):
+                wob = (math.sin(x * 0.012 + k * 2.1) * 3 + math.sin(x * 0.031 + k) * 2) * RS
+                h = max(RS, int(th * (1 + 0.5 * math.sin(x * 0.007 + k * 1.7))))
+                layer.fill(col + (a,), (x, int(yc + wob - h / 2), 2 * RS, h))
+            s.blit(layer, (0, 0))
         return s
 
     def ground_colors(self, race):
@@ -4159,7 +5148,7 @@ class Render:
         grass = self.ground_colors(race)
         fog = wk == "fog"
         fogc = (200, 202, 205)
-        S.fill(grass[0] if not fog else fogc, (0, HORIZON + 6, W, H - HORIZON - 6))
+        S.fill(grass[0] if not fog else fogc, (0, HORIZON + 6 * RS, W, H - HORIZON - 6 * RS))
         moving = race.state != "countdown"
         stride = self.t * (11 if race.kicking else 8)
         bob = 0.04 * abs(math.sin(stride)) if moving else 0.0
@@ -4174,6 +5163,9 @@ class Render:
         dx = -c.curve[ci] * frac
         maxy = float(H)
         proj = [None] * DRAW
+        puddle_sky = self.sky_colors(wk)[1] if wk in ("rain", "storm") else None
+        edge = EDGE_SNOW if wk == "snow" else (EDGE_SAND if c.style == "desert" else EDGE_COL)
+        later = None
         for n in range(DRAW):
             i = ci + n
             if i >= c.n - 1:
@@ -4201,31 +5193,55 @@ class Render:
             tcol = TERRAIN_COL[c.terr[i]]
             if stripe:
                 tcol = shade(tcol, 0.93)
+            gcol0, tcol0 = gcol, tcol
             if fz > 0:
                 gcol = tuple(int(lerp(gcol[q], fogc[q], fz)) for q in range(3))
                 tcol = tuple(int(lerp(tcol[q], fogc[q], fz)) for q in range(3))
-            top = max(-10, int(Y2))
+            top = max(-10 * RS, int(Y2))
             bot = int(min(Y1, maxy)) + 1
             S.fill(gcol, (0, top, W, max(1, bot - top)))
             hw = c.half[i]
-            S.set_clip((0, 0, W, int(maxy) + 1))
-            pts = [(clamp(X1 - hw * s1, -4000, 4000), clamp(Y1, -500, 2000)),
-                   (clamp(X1 + hw * s1, -4000, 4000), clamp(Y1, -500, 2000)),
-                   (clamp(X2 + hw * s2, -4000, 4000), Y2), (clamp(X2 - hw * s2, -4000, 4000), Y2)]
+            cut = (0, 0, W, int(maxy) + 1) if Y1 > maxy + 0.001 else None   # a nearer crest hides the near part
+            if cut:
+                S.set_clip(cut)
+            pts = [(clamp(X1 - hw * s1, -BIG, BIG), clamp(Y1, -500 * RS, 2000 * RS)),
+                   (clamp(X1 + hw * s1, -BIG, BIG), clamp(Y1, -500 * RS, 2000 * RS)),
+                   (clamp(X2 + hw * s2, -BIG, BIG), Y2), (clamp(X2 - hw * s2, -BIG, BIG), Y2)]
+            near = n < NEAR_DETAIL
+            if near and not c.track and EDGE_W * s1 >= 1:
+                ew = hw + EDGE_W
+                ecol = edge if fz <= 0 else tuple(int(lerp(edge[q], fogc[q], fz)) for q in range(3))
+                pygame.draw.polygon(S, ecol, [(clamp(X1 - ew * s1, -BIG, BIG), pts[0][1]),
+                                              (clamp(X1 + ew * s1, -BIG, BIG), pts[1][1]),
+                                              (clamp(X2 + ew * s2, -BIG, BIG), Y2), (clamp(X2 - ew * s2, -BIG, BIG), Y2)])
             pygame.draw.polygon(S, tcol, pts)
             if c.track:
                 if n < 70:
                     for ln in range(0, 9):
                         o = -hw + ln * hw / 4.0
-                        pygame.draw.line(S, (240, 240, 240), (clamp(X1 + o * s1, -4000, 4000), pts[0][1]),
-                                         (clamp(X2 + o * s2, -4000, 4000), Y2))
+                        pygame.draw.line(S, (240, 240, 240), (clamp(X1 + o * s1, -BIG, BIG), pts[0][1]),
+                                         (clamp(X2 + o * s2, -BIG, BIG), Y2))
                 if i in c.arch_at:
                     pygame.draw.polygon(S, (250, 250, 250), [pts[0], pts[1], (pts[1][0], pts[1][1] - max(1, 0.5 * s1)),
                                                              (pts[0][0], pts[0][1] - max(1, 0.5 * s1))])
-            if n < 60 and c.decals[i]:
-                self.draw_decals(S, c.decals[i], X1, Y1, s1, X2, Y2, s2, hw, wk in ("rain", "storm"), fz)
-            S.set_clip(None)
+            clipped = cut
+            if later:                   # the nearer strip's marks go over this strip, so it can't cut off their far half
+                if later[0] != cut:
+                    S.set_clip(later[0])
+                self.draw_decals(S, *later[1:])
+                clipped = later[0]
+            later = None
+            if near and c.decals[i]:
+                later = (cut, c.decals[i], X1, Y1, s1, X2, Y2, s2, hw, tcol0, gcol0, puddle_sky, fz)
+            if clipped:
+                S.set_clip(None)
             maxy = Y2
+        if later:
+            if later[0]:
+                S.set_clip(later[0])
+            self.draw_decals(S, *later[1:])
+            if later[0]:
+                S.set_clip(None)
         if c.track:
             self.draw_lane_numbers(S, c, proj, ci)
         # ---- sprites far to near
@@ -4248,18 +5264,20 @@ class Render:
                 buckets.setdefault(n, []).append(GhostMark(gd))
         snow = wk == "snow"
         shk = shadow_kind(wk)
+        season = leaf_season((getattr(race, "meet", None) or {}).get("month", 10))
         for n in range(DRAW - 1, -1, -1):
             pr = proj[n]
             if pr is None:
                 continue
             i, X1, Y1, s1, X2, Y2, s2, clip, z1 = pr
-            if Y1 < -50 or (fog and z1 > 170):
+            if Y1 < -50 * RS or (fog and z1 > 170):
                 continue
             hw = c.half[i]
             for kind, side, off, var in c.scen[i]:
                 sx = X1 + side * (hw + off) * s1
                 if kind == "tree":
-                    im = self.img(("tree", var, c.bg, snow), lambda: make_tree_img(var, c.bg, snow))
+                    mo = {"green": 9, "fall": 10, "late": 11}[season]
+                    im = self.img(("tree", var, c.bg, snow, season), lambda: make_tree_img(var, c.bg, snow, mo))
                     hm = tree_world_h(var, c.bg)
                 elif kind == "flag":
                     im = self.img(("flag", var), lambda: make_flag_img(var))
@@ -4269,6 +5287,10 @@ class Render:
                     im = self.img(("fan", var, snow, ff), lambda: make_fan_img(var, snow, ff))
                     hm = 1.7
                 self.blit_world(S, im, sx, Y1, hm * s1, clip)
+            if n < PROP_NEAR:
+                for kind, side, off, var in c.props[i]:
+                    im = self.prop_img(race, kind, var, snow)
+                    self.blit_world(S, im, X1 + side * (hw + off) * s1, Y1, PROP_H[kind] * s1, clip)
             if not c.track and n < 80 and i % 2 == 0:
                 self.draw_tape(S, proj, n, c, clip, clamp(z1 / 140.0, 0, 1) if fog else 0.0)
             if i in c.arch_at and not c.track:
@@ -4283,19 +5305,21 @@ class Render:
                     if isinstance(r, GhostMark):
                         self.draw_ghost(S, race, sx, sy, sc, clip, stride_frame(self.t, 0.0) if moving else STAND_FRAME)
                         continue
-                    if shk and sy < clip and sc > 1.5:
-                        w = max(2, int(0.9 * sc))
+                    if shk and sy < clip and sc > 1.5 * RS:
+                        w = max(2 * RS, int(0.9 * sc))
                         sh = self.img(("shadow", w, shk), lambda: self.make_shadow(w, shk))
                         S.set_clip((0, 0, W, int(clip) + 1))
                         S.blit(sh, (int(sx - w / 2 + (sc * 0.3 if shk == "sun" else 0)), int(sy - sh.get_height() / 2)))
                         S.set_clip(None)
                     frame = stride_frame(self.t, r.wp) if moving else STAND_FRAME
                     self.blit_world(S, self.runner_img(r, frame, 1.75 * sc), sx, sy, 1.75 * sc, clip)
+                    if 1.75 * sc >= BIB_DIGIT_PX and sy - 1.75 * sc < clip:
+                        self.draw_bib(S, race, r, sx, sy, 1.75 * sc, frame, clip)
                     top = sy - 1.75 * sc
-                    if r.rv and 1.75 * sc >= 12 and top < clip and top > 10:
-                        self.txt(S, r.name.split()[-1].upper(), (sx, top - 10), self.f8, RIVAL_COL, center=True)
+                    if r.rv and 1.75 * sc >= 12 * RS and top < clip and top > 10 * RS:
+                        self.txt(S, r.name.split()[-1].upper(), (sx, top - 10 * RS), self.rf8, RIVAL_COL, center=True)
                     if r.tag and top < clip:          # the other player in a two-player race
-                        self.txt(S, r.tag, (sx, max(14, top - 10)), self.f8, TAG_COLS[r.tag], center=True)
+                        self.txt(S, r.tag, (sx, max(14 * RS, top - 10 * RS)), self.rf8, TAG_COLS[r.tag], center=True)
         self.draw_precip(S, race)
         self.draw_arms(S, stride if moving else 0.0, p, arm_spread)
         if hud:
@@ -4305,7 +5329,7 @@ class Render:
         """The record you're chasing: your own runner, see-through and pale blue, with its name above."""
         p = race.p
         h = 1.75 * sc
-        key = ("ghost", p.prim, p.sec, p.skin, p.hair, p.shoe, frame, p.female, h < LOD_PX,
+        key = ("ghost", p.prim, p.sec, p.skin, p.hair, p.shoe, frame, p.female, runner_level(h),
                p.style or hair_style(p.name, p.female))
 
         def make():
@@ -4313,13 +5337,17 @@ class Render:
             im.fill((190, 215, 255, 110), special_flags=pygame.BLEND_RGBA_MULT)
             return im
         self.blit_world(S, self.img(key, make), sx, sy, h, clip)
-        if h >= 12 and sy - h > 10 and 0 <= sx <= LOW_W and sy - h < clip:
+        if h >= 12 * RS and sy - h > 10 * RS and 0 <= sx <= LOW_W and sy - h < clip:
             race.ghost_drawn = True          # big enough to carry its name: no HUD marker needed
-            self.txt(S, race.ghost["short"], (sx, sy - h - 10), self.f8, GHOST_COL, center=True)
+            self.txt(S, race.ghost["short"], (sx, sy - h - 10 * RS), self.rf8, GHOST_COL, center=True)
 
     def make_shadow(self, w, kind="sun"):
-        s = pygame.Surface((w, max(2, w // 3)), pygame.SRCALPHA)
-        pygame.draw.ellipse(s, (0, 0, 0, 90 if kind == "sun" else 50), (0, 0, w, max(2, w // 3)))
+        """A two-tone shadow: a lighter rim round a darker core."""
+        h = max(2 * RS, w // 3)
+        a = 90 if kind == "sun" else 50
+        s = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.ellipse(s, (0, 0, 0, a * 3 // 5), (0, 0, w, h))
+        pygame.draw.ellipse(s, (0, 0, 0, a), (w // 5, h // 5, w - 2 * (w // 5), h - 2 * (h // 5)))
         return s
 
     def draw_precip(self, S, race):
@@ -4331,13 +5359,20 @@ class Render:
             ov = self.img(("dark", k), lambda: self.make_overlay((20, 25, 40, 50 if k == "rain" else 85)))
             S.blit(ov, (0, 0))
             rng = random.Random(int(self.t * 30))
-            slant = int(clamp(rel * 0.8, -6, 6))
-            for _ in range(80 if k == "rain" else 170):
-                rx, ry = rng.randint(-10, W + 10), rng.randint(0, H)
-                pygame.draw.line(S, (190, 200, 225), (rx, ry), (rx + slant, ry + 7))
-            for _ in range(25):
-                rx, ry = rng.randint(0, W), rng.randint(HORIZON + 30, H)
-                S.fill((210, 220, 240), (rx, ry, 2, 1))
+            slant = clamp(rel * 0.8, -6, 6) * RS
+            for q in range(90 if k == "rain" else 180):          # fine streaks in two tones and three lengths
+                rx, ry = rng.randint(-10 * RS, W + 10 * RS), rng.randint(0, H)
+                ln = (4 + q % 3) * RS
+                pygame.draw.line(S, RAIN_COLS[q % 2], (rx, ry), (rx + int(slant * ln / (7 * RS)), ry + ln))
+            c, p = race.c, race.p
+            hw = c.half_at(p.d)
+            for _ in range(16):                                 # splashes on the path: a crown and a drop
+                ry = rng.randint(HORIZON + 40 * RS, H - 4 * RS)
+                sc = (ry - HORIZON) / CAM_H
+                rx = int(W / 2 + (rng.uniform(-0.95, 0.95) - p.u) * hw * sc)
+                w = max(3, int(0.12 * sc))
+                S.fill(SPLASH_COL, (rx - w // 2, ry, w, max(1, w // 6)))
+                S.fill(SPLASH_COL, (rx - RS // 2, ry - max(2, w // 3), RS, max(1, w // 6)))
             if k == "storm":
                 if self.flash <= 0 and rng.random() < 0.004:
                     self.flash = 0.15
@@ -4346,22 +5381,23 @@ class Render:
                     S.blit(self.img(("flash",), lambda: self.make_overlay((255, 255, 255, 140))), (0, 0))
         elif k == "snow":
             for q in range(110):
-                fx = (q * 53 + self.t * (12 + rel * 3) + math.sin(self.t * 1.3 + q) * 8) % (W + 20) - 10
-                fy = (q * 31 + self.t * (18 + q % 5 * 4)) % H
-                S.fill((250, 250, 255), (int(fx), int(fy), 2 if q % 3 == 0 else 1, 2 if q % 3 == 0 else 1))
+                fx = ((q * 53 + self.t * (12 + rel * 3) + math.sin(self.t * 1.3 + q) * 8) % (W // RS + 20) - 10) * RS
+                fy = (q * 31 + self.t * (18 + q % 5 * 4)) % (H // RS) * RS
+                sz = (3 if q % 7 == 0 else (2 if q % 3 == 0 else 1)) * RS
+                S.fill(FLAKE_COL, (int(fx), int(fy), sz, sz))
         elif k == "fog":
             S.blit(self.img(("fogov",), lambda: self.make_overlay((210, 212, 215, 60))), (0, 0))
         elif k == "hot":
             S.blit(self.img(("heat",), lambda: self.make_overlay((255, 200, 120, 22))), (0, 0))
             for q in range(0, 6, 2):
-                yy = HORIZON + 2 + q * 2
-                xo = int(math.sin(self.t * 6 + q) * 2)
-                S.fill((235, 225, 200), (xo, yy, W, 1))
+                yy = HORIZON + (2 + q * 2) * RS
+                xo = int(math.sin(self.t * 6 + q) * 2) * RS
+                S.fill((235, 225, 200), (xo, yy, W, RS))
         if k in ("windy", "storm") or wx["wind"] > 5:
             for q in range(14):
-                lx = (q * 71 + self.t * (40 + rel * 12)) % (W + 40) - 20
-                ly = (q * 29 + math.sin(self.t * 3 + q) * 10 + self.t * 15) % (H - 40) + 30
-                S.fill([(200, 120, 40), (170, 90, 30), (220, 170, 60)][q % 3], (int(lx), int(ly), 2, 1))
+                lx = ((q * 71 + self.t * (40 + rel * 12)) % (W // RS + 40) - 20) * RS
+                ly = ((q * 29 + math.sin(self.t * 3 + q) * 10 + self.t * 15) % (H // RS - 40) + 30) * RS
+                S.fill([(200, 120, 40), (170, 90, 30), (220, 170, 60)][q % 3], (int(lx), int(ly), 2 * RS, RS))
 
     def make_overlay(self, rgba):
         s = pygame.Surface((LOW_W, LOW_H), pygame.SRCALPHA)
@@ -4369,8 +5405,8 @@ class Render:
         return s
 
     def blit_world(self, S, im, cx, bottom, h_px, clip):
-        h = int(h_px)
-        if h < 2 or h > 600:
+        h = snap_h(h_px)
+        if h < 2 * RS or h > 600 * RS:
             return
         w = max(1, int(im.get_width() * h / im.get_height()))
         if cx + w < 0 or cx - w > LOW_W or bottom - h >= clip:
@@ -4380,14 +5416,14 @@ class Render:
     def draw_scoreboard(self, S, race, x, y):
         """A dark board: the event on line 1, the race clock in amber on line 2."""
         x, y = int(x), int(y)
-        S.fill((50, 52, 60), (x - 1, y - 1, SB_W + 2, SB_H + 2))
+        S.fill((50, 52, 60), (x - RS, y - RS, SB_W + 2 * RS, SB_H + 2 * RS))
         S.fill((14, 14, 18), (x, y, SB_W, SB_H))
-        S.fill((40, 40, 48), (x + 2, y + 12, SB_W - 4, 1))
+        S.fill((40, 40, 48), (x + 2 * RS, y + 12 * RS, SB_W - 4 * RS, RS))
         label = ev_label(race.ev) if race.ev else "%dm" % race.dist
-        ev = self.f8.render(label, False, (235, 235, 235))
-        S.blit(ev, (x + (SB_W - ev.get_width()) // 2, y + 1))
-        clk = self.f8.render(clock_text(race.clock), False, SCORE_COL)
-        S.blit(clk, (x + (SB_W - clk.get_width()) // 2, y + 13))
+        ev = self.rf8.render(label, False, (235, 235, 235))
+        S.blit(ev, (x + (SB_W - ev.get_width()) // 2, y + RS))
+        clk = self.rf8.render(clock_text(race.clock), False, SCORE_COL)
+        S.blit(clk, (x + (SB_W - clk.get_width()) // 2, y + 13 * RS))
 
     def draw_lane_numbers(self, S, c, proj, ci):
         """White lane numbers 1-8 painted on the track just past each finish line (lane 1 inside, on the left)."""
@@ -4397,7 +5433,7 @@ class Render:
                 continue
             i1, X1, Y1, s1, _, _, _, clip, z1 = proj[n1]
             _, _, _, _, X2, Y2, s2, _, _ = proj[n3]
-            if z1 < 0.5 or Y1 - Y2 < 2:
+            if z1 < 0.5 or Y1 - Y2 < 2 * RS:
                 continue
             hw = c.half[i1]
             S.set_clip((0, 0, LOW_W, int(clip) + 1))
@@ -4439,8 +5475,10 @@ class Render:
             out = pygame.transform.scale(im, (max(1, int(min(max_w, w * h / 5))), h))
         S.blit(out, (int(cx - out.get_width() / 2), int(cy - out.get_height() / 2)))
 
-    def draw_decals(self, S, ds, X1, Y1, s1, X2, Y2, s2, hw, wet, fz):
-        """Mud patches (with a shiny puddle in rain) and fallen leaves on one path segment."""
+    def draw_decals(self, S, ds, X1, Y1, s1, X2, Y2, s2, hw, ground, grass, sky, fz):
+        """Ground marks on one segment, one or two fills each (a puddle three): mud, leaves, pebbles, dry cracks,
+        shoe prints and spike marks on the path; tufts, clover and flowers in the grass beside it. `ground` and
+        `grass` are the segment's colours before fog; `sky` is the sky's bottom colour, which puddles show in rain."""
         fogc = (200, 202, 205)
 
         def fogged(col):
@@ -4450,77 +5488,152 @@ class Render:
             ss = lerp(s1, s2, t)
             x = lerp(X1 + u * hw * s1, X2 + u * hw * s2, t)
             y = lerp(Y1, Y2, t)
-            if not (-50 < x < LOW_W + 50 and -10 < y < LOW_H + 10):
+            if not (-50 * RS < x < LOW_W + 50 * RS and -10 * RS < y < LOW_H + 10 * RS):
                 continue
+            ix, iy = int(x), int(y)
             if kind == "mud":
                 w, h = max(2, int(0.9 * ss)), max(1, int(0.28 * ss))
-                pygame.draw.ellipse(S, fogged(MUD_COL), (int(x - w / 2), int(y - h / 2), w, h))
-                if wet and w >= 4:
+                pygame.draw.ellipse(S, fogged(MUD_COL), (ix - w // 2, iy - h // 2, w, h))
+                if sky and w >= 4:
                     pw, ph = max(2, int(w * 0.6)), max(1, int(h * 0.5))
-                    pygame.draw.ellipse(S, fogged((120, 130, 150)), (int(x - pw / 2), int(y - ph / 2), pw, ph))
-                    S.fill(fogged((215, 225, 240)), (int(x - pw / 4), int(y - ph / 2), max(1, pw // 3), 1))
-            else:
+                    pool = tuple((MUD_COL[q] * 2 + sky[q] * 3) // 5 for q in range(3))
+                    pygame.draw.ellipse(S, fogged(pool), (ix - pw // 2, iy - ph // 2, pw, ph))
+                    S.fill(fogged(sky), (ix - pw // 4, iy - ph // 2 + ph // 4, max(1, pw // 3), max(1, ph // 4)))
+                elif w >= 6:                                    # a lighter churned rim on the far side
+                    S.fill(fogged(MUD_HI), (ix - w // 4, iy - h // 2, w // 2, max(1, h // 4)))
+            elif kind == "leaf":
                 lw, lh = max(1, int(0.16 * ss)), max(1, int(0.09 * ss))
-                S.fill(fogged(LEAF_COLS[var % 3]), (int(x - lw / 2), int(y - lh / 2), lw, lh))
+                col = LEAF_COLS[var % 3]
+                S.fill(fogged(col), (ix - lw // 2, iy - lh // 4, lw, max(1, lh // 2)))
+                if lw >= 3:                                     # the leaf's middle, darker along the vein
+                    S.fill(fogged(shade(col, 0.8)), (ix - lw // 4, iy - lh // 2, max(1, lw // 2), lh))
+            elif kind == "pebble":
+                pw, ph = max(1, int(0.16 * ss)), max(1, int(0.09 * ss))
+                S.fill(fogged(PEBBLE_COLS[var % 3]), (ix - pw // 2, iy - ph // 2, pw, ph))
+                if pw >= 3:
+                    S.fill(fogged(PEBBLE_HI), (ix - pw // 2, iy - ph // 2, max(1, pw // 2), max(1, ph // 3)))
+            elif kind == "crack":
+                cw, ch = max(2, int(0.4 * ss)), max(1, int(0.025 * ss))
+                col = fogged(shade(ground, 0.68))
+                S.fill(col, (ix - cw // 2, iy, cw // 2 + 1, ch))
+                S.fill(col, (ix, iy + (ch if var % 2 else -ch), cw // 2, ch))
+            elif kind == "print":
+                pw, ph = max(1, int(0.12 * ss)), max(1, int(0.08 * ss))
+                col = fogged(shade(ground, 0.78))
+                ox = ix + int(0.09 * ss) * (1 if var % 2 else -1)       # a left or a right foot
+                S.fill(col, (ox - pw // 2, iy - ph, pw, ph))           # forefoot, farther
+                if ph >= 2:
+                    S.fill(col, (ox - pw // 3, iy + 1, max(1, pw * 2 // 3), max(1, ph * 2 // 3)))   # heel
+            elif kind == "spike":
+                d, gap = max(1, int(0.03 * ss)), max(1, int(0.05 * ss))
+                col = fogged(shade(ground, 0.7))
+                S.fill(col, (ix - gap, iy, d, d))
+                if gap >= 2:
+                    S.fill(col, (ix + gap - d, iy, d, d))
+            elif kind == "tuft":
+                bw, bh = max(1, int(0.06 * ss)), max(1, int(0.26 * ss))
+                S.fill(fogged(shade(grass, 0.72)), (ix - bw, iy - bh, bw, bh))
+                if bh >= 3:
+                    S.fill(fogged(shade(grass, 1.2)), (ix, iy - bh * 2 // 3, bw, bh * 2 // 3))
+            elif kind == "clover":
+                cw, ch = max(1, int(0.3 * ss)), max(1, int(0.08 * ss))
+                S.fill(fogged(shade(grass, 0.84)), (ix - cw // 2, iy - ch // 2, cw, ch))
+                if cw >= 6:                                     # a white clover head
+                    S.fill(fogged(CLOVER_BLOOM), (ix + cw // 6, iy - ch // 2, max(1, cw // 8), max(1, ch // 2)))
+            elif kind == "grain":
+                gw, gh = max(1, int(0.3 * ss)), max(1, int(0.03 * ss))
+                S.fill(fogged(shade(ground, 0.9 if var % 2 else 1.08)), (ix - gw // 2, iy, gw, gh))
+            elif kind == "flower":
+                fw, fh = max(1, int(0.07 * ss)), max(1, int(0.18 * ss))
+                if fh >= 3:
+                    S.fill(fogged(shade(grass, 0.7)), (ix, iy - fh, max(1, fw // 3), fh))
+                S.fill(fogged(FLOWER_COLS[var % 4]), (ix - fw // 2, iy - fh - fw // 2, fw, fw))
 
     def draw_tape(self, S, proj, n, c, clip, fz):
-        """Course stakes at both path edges every two segments, with tape strung between the stake tops."""
+        """Course stakes at both path edges every two segments, with tape strung between the stake tops; the
+        finish chute's barriers take over in the last 60 m."""
         i, X1, Y1, s1 = proj[n][:4]
         if proj[n][8] < 1.5:                        # right beside the camera: off the edges of the screen
+            return
+        if c.props[i] and c.props[i][0][0] == "chute":
             return
         hw = c.half[i]
         far = proj[n + 2] if n + 2 < DRAW else None
         fogc = (200, 202, 205)
         tape = tuple(int(lerp(TAPE_COL[q], fogc[q], fz)) for q in range(3)) if fz > 0 else TAPE_COL
         stake = tuple(int(lerp(STAKE_COL[q], fogc[q], fz)) for q in range(3)) if fz > 0 else STAKE_COL
-        S.set_clip((0, 0, LOW_W, int(clip) + 1))
+        far_top = far[2] - 0.9 * far[3] if far is not None else -BIG
+        cut = max(Y1, far_top) > clip + 0.5         # a nearer crest hides part of it
+        if cut:
+            S.set_clip((0, 0, LOW_W, int(clip) + 1))
         for side in (-1, 1):
-            bx = clamp(X1 + side * hw * s1, -4000, 4000)
+            bx = clamp(X1 + side * hw * s1, -BIG, BIG)
             top = Y1 - 0.9 * s1
-            sw = int(clamp(0.07 * s1, 1, 4))
+            sw = int(clamp(0.07 * s1, 1, 4 * RS))
             S.fill(stake, (int(bx - sw / 2), int(top), sw, max(1, int(Y1 - top))))
+            if sw >= 3:                             # the stake's shaded side and a cap
+                S.fill(shade(stake, 0.72), (int(bx - sw / 2) + sw - sw // 3, int(top), sw // 3, max(1, int(Y1 - top))))
             if far is not None:
                 j, Xf, Yf, sf = far[:4]
-                fx = clamp(Xf + side * c.half[j] * sf, -4000, 4000)
-                pygame.draw.line(S, tape, (fx, Yf - 0.9 * sf), (bx, top), int(clamp(0.05 * s1, 1, 3)))
-        S.set_clip(None)
+                fx = clamp(Xf + side * c.half[j] * sf, -BIG, BIG)
+                pygame.draw.line(S, tape, (fx, Yf - 0.9 * sf), (bx, top), int(clamp(0.05 * s1, 1, 3 * RS)))
+        if cut:
+            S.set_clip(None)
+
+    def tent_cols(self, race):
+        """The field's team colours (prim, sec), in field order, for the team tents."""
+        cols = getattr(race, "tent_cols", None)
+        if cols is None:
+            cols = []
+            for r in race.R:
+                if (r.prim, r.sec) not in cols:
+                    cols.append((r.prim, r.sec))
+            race.tent_cols = cols = cols or [((200, 40, 40), (240, 240, 240))]
+        return cols
+
+    def prop_img(self, race, kind, var, snow):
+        bg = race.c.bg
+        if kind == "tent":
+            pc = self.tent_cols(race)[var % len(self.tent_cols(race))]
+            return self.img(("prop", "tent", pc, snow), lambda: make_prop_img("tent", var, snow, bg, pc))
+        return self.img(("prop", kind, var, snow, bg), lambda: make_prop_img(kind, var, snow, bg))
 
     def draw_arch(self, S, X, Y, s, hw, info, clip, clock=None):
         """START / MILE / FINISH arch: posts, a banner in the pixel font with a trim stripe; the FINISH banner
         carries a clock box showing the race time."""
         text, col = info
-        if Y - 3.4 * s >= clip or s < 0.3:
+        if Y - 3.4 * s >= clip or s < 0.3 * RS:
             return
         lx, rx = X - (hw + 0.4) * s, X + (hw + 0.4) * s
         top = Y - 3.3 * s
         S.set_clip((0, 0, LOW_W, int(clip) + 1))
-        pw = max(1, int(0.25 * s))
+        pw = max(RS, int(0.25 * s))
         S.fill((90, 90, 90), (int(lx - pw), int(top), pw, int(3.3 * s)))
         S.fill((90, 90, 90), (int(rx), int(top), pw, int(3.3 * s)))
         S.fill((130, 130, 135), (int(lx - pw), int(top), max(1, pw // 3), int(3.3 * s)))
-        bh = max(2, int(0.75 * s))
+        bh = max(2 * RS, int(0.75 * s))
         bw = int(rx - lx)
-        if 0 < bw < 3000:
+        if 0 < bw < 3000 * RS:
             S.fill(col, (int(lx), int(top), bw, bh))
             tr = max(1, bh // 7)
-            if text == "FINISH" and tr >= 2:          # checkered trim
+            if text == "FINISH" and tr >= 2 * RS:     # checkered trim
                 for k in range(0, bw, tr):
                     S.fill((245, 245, 245) if (k // tr) % 2 else (20, 20, 20), (int(lx) + k, int(top), tr, tr))
                     S.fill((20, 20, 20) if (k // tr) % 2 else (245, 245, 245),
                            (int(lx) + k, int(top) + bh - tr, tr, tr))
-            elif bh >= 3:
+            elif bh >= 3 * RS:
                 S.fill(shade(col, 1.6) if sum(col) < 200 else (245, 245, 245), (int(lx), int(top), bw, tr))
                 S.fill(shade(col, 0.6), (int(lx), int(top) + bh - tr, bw, tr))
-            if bh >= 4:
+            if bh >= 4 * RS:
                 im = self.img(("archtxt", text), lambda: self.caps_strip(text, (255, 255, 255)))
-                self.blit_caps(S, im, X, top + bh / 2, bh - 2 * tr - 2, bw * 0.9)
-            if text == "FINISH" and clock is not None and s >= 2.0:
-                cw, ch = max(4, int(2.0 * s)), max(2, int(0.7 * s))
+                self.blit_caps(S, im, X, top + bh / 2, bh - 2 * tr - 2 * RS, bw * 0.9)
+            if text == "FINISH" and clock is not None and s >= 2.0 * RS:
+                cw, ch = max(4 * RS, int(2.0 * s)), max(2 * RS, int(0.7 * s))
                 cx, cy = int(X - cw / 2), int(top - ch)
-                S.fill((60, 60, 70), (cx - 1, cy - 1, cw + 2, ch + 1))
+                S.fill((60, 60, 70), (cx - RS, cy - RS, cw + 2 * RS, ch + RS))
                 S.fill((18, 18, 22), (cx, cy, cw, ch))
                 dig = self.caps_strip(clock_text(clock), SCORE_COL)
-                self.blit_caps(S, dig, X, cy + ch / 2, ch - 2, cw * 0.9)
+                self.blit_caps(S, dig, X, cy + ch / 2, ch - 2 * RS, cw * 0.9)
         S.set_clip(None)
 
     def draw_arms(self, S, stride, p, spread=78):
@@ -4529,122 +5642,162 @@ class Render:
         sw = math.sin(stride)
         for side in (-1, 1):
             a = sw * side
-            hx = W / 2 + side * (spread - a * 6)
-            hy = H - 26 - a * 14
+            hx = W / 2 + side * (spread - a * 6) * RS
+            hy = H - (26 + a * 14) * RS
             im = self.img(("arm", p.skin, p.sec, side), lambda: make_arm_img(skin, p.sec, side))
-            ax, ay = int(hx) - ARM_W // 2, int(hy) - 9
+            ax, ay = int(hx) - ARM_W // 2, int(hy) - 9 * RS
             S.blit(im, (ax, ay))
             # the singlet's side, just outside where the forearm leaves the bottom of the screen
-            yb = H - 1 - ay
-            edge = 20 + (yb - 16) * 0.26 + (11 + (yb - 16) // 12) / 2
+            yb = (H - 1 - ay) // RS
+            edge = (20 + (yb - 16) * 0.26 + (11 + (yb - 16) // 12) / 2) * RS
             ex = ax + (edge if side > 0 else ARM_W - edge)
-            S.fill(p.prim, (int(ex) - (0 if side > 0 else 16), H - 8, 16, 8))
+            S.fill(p.prim, (int(ex) - (0 if side > 0 else 16 * RS), H - 8 * RS, 16 * RS, 8 * RS))
 
     def make_profile_panel(self, c):
-        s = pygame.Surface((96, 26), pygame.SRCALPHA)
+        """The course's elevation, 192x52: a two-tone shaded hill with a bright top line and faint tenths."""
+        W, H = 96 * RS, 26 * RS
+        s = pygame.Surface((W, H), pygame.SRCALPHA)
         s.fill((0, 0, 0, 150))
-        prof = c.profile(95)
+        for k in range(1, 10):
+            s.fill((255, 255, 255, 28), (int(k * W / 10), 0, 1, H))
+        prof = c.profile(W - 1)
         lo, hi = min(prof), max(prof)
         span = max(6.0, hi - lo)
-        for k, yv in enumerate(prof[:96]):
-            h = int(2 + (yv - lo) / span * 17)
-            s.fill((110, 200, 100), (k, 26 - h, 1, h))
-            s.fill((180, 255, 150), (k, 26 - h, 1, 1))
+        for k, yv in enumerate(prof[:W]):
+            h = int(2 * RS + (yv - lo) / span * 17 * RS)
+            s.fill((70, 150, 70), (k, H - h, 1, h))
+            s.fill((110, 200, 100), (k, H - h, 1, min(h, 3 * RS)))
+            s.fill((190, 255, 160), (k, H - h, 1, 1))
         return s
 
     def make_map(self, c):
-        s = pygame.Surface((58, 42), pygame.SRCALPHA)
+        """The route from above, 116x84: a 2-px route with a dark edge, green start and red finish squares."""
+        W, H, M = 58 * RS, 42 * RS, 3 * RS
+        s = pygame.Surface((W, H), pygame.SRCALPHA)
         s.fill((0, 0, 0, 140))
         end = OFF + int(c.dist / SEG)
         xs, ys = c.mx[OFF:end], c.my[OFF:end]
         minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
-        sc = min(52 / max(1.0, maxx - minx), 36 / max(1.0, maxy - miny))
+        sc = min((W - 2 * M) / max(1.0, maxx - minx), (H - 2 * M) / max(1.0, maxy - miny))
         self.map_tf = (minx, miny, sc)
-        pts = [(3 + (xs[k] - minx) * sc, 3 + (ys[k] - miny) * sc) for k in range(0, len(xs), 3)]
+        pts = [(M + (xs[k] - minx) * sc, M + (ys[k] - miny) * sc) for k in range(0, len(xs), 2)]
         if len(pts) > 1:
-            pygame.draw.lines(s, (230, 230, 230), False, pts)
-        s.fill((80, 255, 80), (int(pts[0][0]) - 1, int(pts[0][1]) - 1, 3, 3))
-        s.fill((255, 80, 80), (int(pts[-1][0]) - 1, int(pts[-1][1]) - 1, 3, 3))
+            pygame.draw.lines(s, (40, 40, 48), False, pts, 4)
+            pygame.draw.lines(s, (230, 230, 230), False, pts, 2)
+        for (x, y), col in ((pts[0], (80, 255, 80)), (pts[-1], (255, 80, 80))):
+            s.fill((20, 20, 24), (int(x) - 3, int(y) - 3, 7, 7))
+            s.fill(col, (int(x) - 2, int(y) - 2, 5, 5))
+        return s
+
+    def make_weather_icon(self, kind):
+        """A 24x24 weather picture for the HUD: sun with rays, a layered cloud with rain or snow, or a roof."""
+        s = pygame.Surface((12 * RS, 12 * RS), pygame.SRCALPHA)
+        if kind == "indoor":                   # a roof, not a cloud
+            pygame.draw.polygon(s, (220, 220, 230), [(0, 12), (10, 2), (20, 12)])
+            s.fill((220, 220, 230), (2, 12, 16, 8))
+            s.fill((150, 150, 165), (8, 14, 4, 6))
+        elif kind in ("sunny", "hot"):
+            for a in range(8):
+                ang = a * math.pi / 4
+                pygame.draw.line(s, (255, 200, 40), (10 + math.cos(ang) * 6, 10 + math.sin(ang) * 6),
+                                 (10 + math.cos(ang) * 9, 10 + math.sin(ang) * 9), 2)
+            pygame.draw.circle(s, (255, 210, 50), (10, 10), 6)
+            pygame.draw.circle(s, (255, 240, 140), (9, 9), 3)
+        else:
+            dark = kind in ("rain", "storm", "overcast", "snow")
+            back, front = ((160, 165, 175), (205, 208, 215)) if dark else ((205, 210, 220), (245, 245, 250))
+            pygame.draw.circle(s, back, (14, 8), 6)
+            pygame.draw.circle(s, front, (8, 10), 6)
+            pygame.draw.circle(s, front, (15, 11), 5)
+            s.fill(front, (4, 11, 16, 5))
+            s.fill(shade(front, 0.85), (4, 15, 16, 1))
+            if kind in ("rain", "storm"):
+                for q in range(3):
+                    s.fill((120, 170, 255), (5 + q * 5, 18, 2, 4))
+            if kind == "snow":
+                for q in range(3):
+                    s.fill((255, 255, 255), (5 + q * 5, 19, 2, 2))
+            if kind == "storm":
+                pygame.draw.polygon(s, (255, 230, 60), [(12, 14), (9, 19), (12, 19), (10, 23), (15, 17), (12, 17)])
         return s
 
     def weather_icon(self, S, x, y, wx):
-        k = wx["kind"]
-        if k == "indoor":                      # a roof, not a cloud
-            pygame.draw.polygon(S, (220, 220, 230), [(x, y + 6), (x + 5, y + 1), (x + 10, y + 6)])
-            S.fill((220, 220, 230), (x + 1, y + 6, 8, 4))
-        elif k in ("sunny", "hot"):
-            pygame.draw.circle(S, (255, 220, 60), (x + 5, y + 5), 4)
-        else:
-            pygame.draw.circle(S, (230, 230, 235), (x + 4, y + 5), 3)
-            pygame.draw.circle(S, (230, 230, 235), (x + 7, y + 4), 4)
-            if k in ("rain", "storm"):
-                for q in range(3):
-                    S.fill((120, 170, 255), (x + 2 + q * 3, y + 9, 1, 2))
-            if k == "snow":
-                for q in range(3):
-                    S.fill((255, 255, 255), (x + 2 + q * 3, y + 9, 1, 1))
+        S.blit(self.img(("wxicon", wx["kind"]), lambda: self.make_weather_icon(wx["kind"])), (x, y))
+
+    def hud_bar(self, S, x, y, w, h, frac, col):
+        """A bar with a dark frame, a darker trough and a lit top edge on the filled part."""
+        S.fill((10, 10, 12), (x, y, w, h))
+        S.fill((34, 34, 40), (x + RS, y + RS, w - 2 * RS, h - 2 * RS))
+        fw = int(clamp(frac, 0, 1) * (w - 2 * RS))
+        if fw > 0:
+            S.fill(col, (x + RS, y + RS, fw, h - 2 * RS))
+            S.fill(shade(col, 1.3), (x + RS, y + RS, fw, RS))
 
     def draw_hud(self, S, race):
         c, p = race.c, race.p
         W, H = LOW_W, LOW_H
-        bar = self.img(("hudbar",), lambda: self.make_overlay_rect(W, 12, (0, 0, 0, 140)))
+        bar = self.img(("hudbar",), lambda: self.make_overlay_rect(W, 12 * RS, (0, 0, 0, 140)))
         S.blit(bar, (0, 0))
         title = race.meet["name"] + ((" - " + NON_NAME[race.ev] if race.meet.get("kind") == "t_non" else
                                       " - " + race.ev + "m") if race.ev else "")
-        self.txt(S, title[:40], (3, 2), self.f8, (255, 220, 0))
-        self.txt(S, fmt_time(race.clock), (W - 3, 2), self.f8, right=True)
-        self.txt(S, ordinal(race.place), (4, 15), self.f16)
-        self.txt(S, "of %d" % len(race.R), (4, 34), self.f8, (200, 200, 200))
+        self.txt(S, title[:40], (3 * RS, 2 * RS), self.rf8, (255, 220, 0))
+        self.txt(S, fmt_time(race.clock), (W - 3 * RS, 2 * RS), self.rf8, right=True)
+        self.txt(S, ordinal(race.place), (4 * RS, 15 * RS), self.rf16)
+        self.txt(S, "of %d" % len(race.R), (4 * RS, 34 * RS), self.rf8, (200, 200, 200))
         wx = race.wx
-        self.weather_icon(S, 4, 44, wx)
-        self.txt(S, "%dF" % wx["temp"], (17, 45), self.f8)
+        self.weather_icon(S, 4 * RS, 44 * RS, wx)
+        self.txt(S, "%dF" % wx["temp"], (17 * RS, 45 * RS), self.rf8)
         hw = race.headwind
         if wx["wind"] > 0.3:
             ang = math.atan2(math.sin(wx["wdir"] - c.head[c.idx(p.d)]), math.cos(wx["wdir"] - c.head[c.idx(p.d)]))
-            cx, cy = 10, 64
-            ex, ey = cx + math.sin(ang) * 6, cy + math.cos(ang) * 6
-            pygame.draw.line(S, (200, 230, 255), (cx - (ex - cx), cy - (ey - cy)), (ex, ey), 2)
-            S.fill((255, 255, 255), (int(ex) - 1, int(ey) - 1, 3, 3))
+            cx, cy = 10 * RS, 64 * RS
+            ex, ey = cx + math.sin(ang) * 6 * RS, cy + math.cos(ang) * 6 * RS
+            pygame.draw.line(S, (200, 230, 255), (cx - (ex - cx), cy - (ey - cy)), (ex, ey), 2 * RS)
+            S.fill((255, 255, 255), (int(ex) - RS - 1, int(ey) - RS - 1, 2 * RS + 2, 2 * RS + 2))
             self.txt(S, "%s %.0f" % ("HEAD" if hw > 0.5 else "TAIL" if hw < -0.5 else "CROSS", wx["wind"] * 2.237),
-                     (19, 60), self.f8, (200, 230, 255))
+                     (19 * RS, 60 * RS), self.rf8, (200, 230, 255))
         # top-right elevation panel (XC) / lap counter (track)
         if c.track:
-            self.txt(S, "LAP %d/%d" % track_lap(race.dist, p.d), (W - 4, 15), self.f12, right=True)
+            self.txt(S, "LAP %d/%d" % track_lap(race.dist, p.d), (W - 4 * RS, 15 * RS), self.rf12, right=True)
             if race.dist - p.d < 400 and race.dist > 400:
-                self.txt(S, "BELL LAP!", (W - 4, 31), self.f8, (255, 220, 0), right=True)
+                self.txt(S, "BELL LAP!", (W - 4 * RS, 31 * RS), self.rf8, (255, 220, 0), right=True)
         else:
             prof = self.img(("prof", c.venue, c.dist, race.wx["kind"]), lambda: self.make_profile_panel(c))
-            px = W - 100
-            S.blit(prof, (px, 14))
-            mx = px + int(clamp(p.d / race.dist, 0, 1) * 95)
-            S.fill((255, 60, 60), (mx, 13, 2, 28))
+            px = W - 100 * RS
+            S.blit(prof, (px, 14 * RS))
+            mx = px + int(clamp(p.d / race.dist, 0, 1) * (95 * RS))
+            S.fill((120, 20, 20), (mx - 1, 13 * RS, 2 * RS + 2, 28 * RS))
+            S.fill((255, 70, 60), (mx, 13 * RS, 2 * RS, 28 * RS))
             g = c.grade_at(p.d) * 100
-            self.txt(S, "ELEV %+.1f%%" % g, (px, 42), self.f8,
+            self.txt(S, "ELEV %+.1f%%" % g, (px, 42 * RS), self.rf8,
                      (255, 160, 120) if g > 2 else (140, 220, 255) if g < -2 else (230, 230, 230))
-            self.txt(S, "%.2f mi" % (max(0.0, race.dist - p.d) / MILE), (W - 3, 42), self.f8, right=True)
+            self.txt(S, "%.2f mi" % (max(0.0, race.dist - p.d) / MILE), (W - 3 * RS, 42 * RS), self.rf8, right=True)
             mp = self.img(("map", c.venue, c.dist), lambda: self.make_map(c))
-            S.blit(mp, (W - 60, H - 64))
+            S.blit(mp, (W - 60 * RS, H - 64 * RS))
             minx, miny, sc = self.map_tf_for(c)
             k = c.idx(max(0.0, p.d))
-            S.fill((255, 230, 0), (W - 60 + int(3 + (c.mx[k] - minx) * sc) - 1, H - 64 + int(3 + (c.my[k] - miny) * sc) - 1, 3, 3))
+            dx = W - 60 * RS + int(3 * RS + (c.mx[k] - minx) * sc)
+            dy = H - 64 * RS + int(3 * RS + (c.my[k] - miny) * sc)
+            S.fill((40, 30, 0), (dx - 4, dy - 4, 9, 9))
+            S.fill((255, 230, 0), (dx - 3, dy - 3, 7, 7))
         lab = c.label_at(p.d) if not c.track else None
         if lab and race.state == "run":
-            self.txt(S, lab, (W // 2, 32), self.f10, (255, 230, 120), center=True)
+            self.txt(S, lab, (W // 2, 32 * RS), self.rf10, (255, 230, 120), center=True)
         # effort + energy
-        S.fill((20, 20, 20), (4, H - 30, 82, 7))
         ef = race.kick_mult if race.kicking else race.effort
-        S.fill((90, 160, 255) if not race.kicking else (255, 120, 40),
-               (5, H - 29, int(clamp((ef - 0.80) / 0.32, 0, 1) * 80), 5))
-        S.fill((255, 255, 255), (5 + int((1.0 - 0.80) / 0.32 * 80), H - 31, 1, 9))
-        self.txt(S, "EFFORT %d%%%s" % (int(ef * 100), "  KICK!" if race.kicking else ""), (4, H - 41), self.f8)
-        S.fill((20, 20, 20), (4, H - 18, 82, 8))
+        self.hud_bar(S, 4 * RS, H - 30 * RS, 82 * RS, 7 * RS, (ef - 0.80) / 0.32,
+                     (90, 160, 255) if not race.kicking else (255, 120, 40))
+        S.fill((255, 255, 255), (5 * RS + int((1.0 - 0.80) / 0.32 * 80 * RS), H - 31 * RS, RS, 9 * RS))
+        self.txt(S, "EFFORT %d%%%s" % (int(ef * 100), "  KICK!" if race.kicking else ""), (4 * RS, H - 41 * RS),
+                 self.rf8)
         e = p.energy
         ecol = (0, 210, 90) if e > 40 else (240, 200, 0) if e > 15 else (240, 50, 40)
-        S.fill(ecol, (5, H - 17, int(e * 0.8), 6))
-        self.txt(S, "ENERGY", (88, H - 19), self.f8)
+        self.hud_bar(S, 4 * RS, H - 18 * RS, 82 * RS, 8 * RS, e / 100.0, ecol)
+        self.txt(S, "ENERGY", (88 * RS, H - 19 * RS), self.rf8)
         if p.v > 0.5 and not c.track:
             pace = MILE / p.v
-            self.txt(S, "%d:%02d/mi" % (int(pace // 60), int(pace % 60)), (88, H - 31), self.f8, (180, 220, 255))
+            self.txt(S, "%d:%02d/mi" % (int(pace // 60), int(pace % 60)), (88 * RS, H - 31 * RS), self.rf8,
+                     (180, 220, 255))
         st = []
         if race.draft > 0.01:
             st.append(("DRAFT -%d%%" % int(race.draft * 100), (120, 255, 140)))
@@ -4660,7 +5813,7 @@ class Render:
         if c.terr_at(p.d) == "mud":
             st.append(("MUD", (200, 160, 110)))
         for k2, (s2, col) in enumerate(st):
-            self.txt(S, s2, (W // 2, H - 22 - k2 * 10), self.f8, col, center=True)
+            self.txt(S, s2, (W // 2, H - (22 + k2 * 10) * RS), self.rf8, col, center=True)
         if p.energy < 20 and not p.done:
             v = self.vignette.copy()
             v.set_alpha(int(150 + 100 * math.sin(self.t * 6)))
@@ -4668,14 +5821,14 @@ class Render:
         if race.ghost and race.state == "run" and not p.done and not race.ghost_drawn:
             gap = ghost_d(race.ghost["prof"], race.ghost["t"], race.clock) - p.d
             self.txt(S, "%s %s %dm" % (race.ghost["short"], "^" if gap >= 0 else "v", round(abs(gap))),
-                     (W // 2, 16), self.f8, GHOST_COL, center=True)
+                     (W // 2, 16 * RS), self.rf8, GHOST_COL, center=True)
         if race.popup and race.popup_t > 0:
-            self.txt(S, race.popup, (W // 2, 52), self.f12, center=True)
+            self.txt(S, race.popup, (W // 2, 52 * RS), self.rf12, center=True)
         if race.state == "countdown":
             n = race.cd
             word = "ON YOUR MARKS" if n > 2.4 else "SET" if n > 1.2 else "GO!" if n > 0.4 else "BANG!"
-            self.txt(S, word, (W // 2, 70), self.f24, (255, 230, 0), center=True)
-            self.txt(S, "UP/DOWN effort  SPACE kick  LEFT/RIGHT move", (W // 2, 100), self.f8, center=True)
+            self.txt(S, word, (W // 2, 70 * RS), self.rf24, (255, 230, 0), center=True)
+            self.txt(S, "UP/DOWN effort  SPACE kick  LEFT/RIGHT move", (W // 2, 100 * RS), self.rf8, center=True)
 
     def map_tf_for(self, c):
         key = ("maptf", c.venue, c.dist)
@@ -4691,8 +5844,8 @@ class Render:
 
     def make_vignette(self):
         v = pygame.Surface((LOW_W, LOW_H), pygame.SRCALPHA)
-        for k in range(24):
-            a = int(30 * (24 - k) / 24)
+        for k in range(24 * RS):
+            a = int(30 * (24 * RS - k) / (24 * RS))
             pygame.draw.rect(v, (160, 0, 0, a), (k, k, LOW_W - 2 * k, LOW_H - 2 * k), 1)
         return v
 
@@ -5087,6 +6240,12 @@ class Game(Render):
         self.f16 = PixelFont(GLYPHS_SMALL, 2, False, 19, 14)
         self.f24 = PixelFont(GLYPHS_REG, 2, True, 28, 21)
         self.f36 = PixelFont(GLYPHS_REG, 3, True, 40, 31)
+        # the race at 640x360: the same text at twice the scale, so it keeps its size on screen
+        self.rf8 = PixelFont(GLYPHS_SMALL, 2, False, 20, 14)
+        self.rf10 = PixelFont(GLYPHS_REG, 2, False, 24, 18)
+        self.rf12 = PixelFont(GLYPHS_REG, 2, True, 30, 22)
+        self.rf16 = PixelFont(GLYPHS_SMALL, 4, False, 38, 28)
+        self.rf24 = PixelFont(GLYPHS_REG, 4, True, 56, 42)
         self.state = "title"
         self.sel = 0
         self.scroll = 0
@@ -5095,6 +6254,7 @@ class Game(Render):
         self.world = None
         self.race = None
         self.cache, self.scache, self.rcache = {}, {}, {}
+        self.scache_px = self.rcache_px = 0
         self.inp = {}
         self.msg = ""
         self.rb_tab, self.rb_back, self.rb_scroll = 0, "hub", 0     # record book: tab, return state, scroll
@@ -5770,9 +6930,9 @@ class Game(Render):
             else:
                 self.draw_split(race, show=False)
             S.blit(self.img(("pause",), lambda: self.make_overlay((0, 0, 0, 150))), (0, 0))
-            self.txt(S, "PAUSED", (LOW_W // 2, 60), self.f16, (255, 220, 0), center=True)
-            self.txt(S, "P resume   Q quit" + (" to title" if self.mode == "two" else ""), (LOW_W // 2, 90),
-                     self.f8, center=True)
+            self.txt(S, "PAUSED", (LOW_W // 2, 60 * RS), self.rf16, (255, 220, 0), center=True)
+            self.txt(S, "P resume   Q quit" + (" to title" if self.mode == "two" else ""), (LOW_W // 2, 90 * RS),
+                     self.rf8, center=True)
             self.present(S)
             return
         pr = pygame.key.get_pressed()
@@ -5790,60 +6950,58 @@ class Game(Render):
             self.end_mode_race()
 
     def draw_split(self, race, show=True):
-        """Two players side by side: each half is the middle 160 columns of that player's own view."""
+        """Two players side by side: each half is the middle 320 columns of that player's own view."""
         S = self.split
         try:
             for k in range(len(race.humans)):
                 race.focus = k
                 self.draw_race(self.low, race, hud=False, arm_spread=58)
-                S.blit(self.low, (160 * k, 0), (80, 0, 160, LOW_H))
-                self.draw_pvp_hud(S, race, k, 160 * k)
+                S.blit(self.low, (LOW_W // 2 * k, 0), (LOW_W // 4, 0, LOW_W // 2, LOW_H))
+                self.draw_pvp_hud(S, race, k, LOW_W // 2 * k)
         finally:
             race.focus = 0
-        S.fill((12, 12, 18), (159, 0, 2, LOW_H))
+        S.fill((12, 12, 18), (LOW_W // 2 - RS, 0, 2 * RS, LOW_H))
         if show:
             self.present(S)
 
     def draw_pvp_hud(self, S, race, k, x0):
-        """One player's compact race display inside their 160-px half."""
+        """One player's compact race display inside their half (320 px)."""
         h = race.humans[k]
         p, other = h.r, race.humans[1 - k].r
         tag = p.tag or "P%d" % (k + 1)
         H = LOW_H
-        S.blit(self.img(("pvpbar",), lambda: self.make_overlay_rect(160, 12, (0, 0, 0, 140))), (x0, 0))
-        self.txt(S, tag, (x0 + 3, 2), self.f8, TAG_COLS.get(tag, (255, 255, 255)))
-        self.txt(S, "%s of %d" % (ordinal(h.place), len(race.R)), (x0 + 22, 2), self.f8)
-        self.txt(S, fmt_time(race.clock), (x0 + 157, 2), self.f8, right=True)
-        self.txt(S, pvp_gap_text(p, other, other.tag or "P%d" % (2 - k)), (x0 + 157, 15), self.f8,
+        S.blit(self.img(("pvpbar",), lambda: self.make_overlay_rect(160 * RS, 12 * RS, (0, 0, 0, 140))), (x0, 0))
+        self.txt(S, tag, (x0 + 3 * RS, 2 * RS), self.rf8, TAG_COLS.get(tag, (255, 255, 255)))
+        self.txt(S, "%s of %d" % (ordinal(h.place), len(race.R)), (x0 + 22 * RS, 2 * RS), self.rf8)
+        self.txt(S, fmt_time(race.clock), (x0 + 157 * RS, 2 * RS), self.rf8, right=True)
+        self.txt(S, pvp_gap_text(p, other, other.tag or "P%d" % (2 - k)), (x0 + 157 * RS, 15 * RS), self.rf8,
                  TAG_COLS.get(other.tag, (255, 255, 255)), right=True)
         if race.track:
-            self.txt(S, "LAP %d/%d" % track_lap(race.dist, p.d), (x0 + 3, 15), self.f8)
+            self.txt(S, "LAP %d/%d" % track_lap(race.dist, p.d), (x0 + 3 * RS, 15 * RS), self.rf8)
         else:
-            self.txt(S, "%.2f mi" % (max(0.0, race.dist - p.d) / MILE), (x0 + 3, 15), self.f8)
+            self.txt(S, "%.2f mi" % (max(0.0, race.dist - p.d) / MILE), (x0 + 3 * RS, 15 * RS), self.rf8)
         ef = h.kick_mult if h.kicking else h.effort
-        S.fill((20, 20, 20), (x0 + 4, H - 28, 72, 6))
-        S.fill((90, 160, 255) if not h.kicking else (255, 120, 40),
-               (x0 + 5, H - 27, int(clamp((ef - 0.80) / 0.32, 0, 1) * 70), 4))
-        S.fill((255, 255, 255), (x0 + 5 + int((1.0 - 0.80) / 0.32 * 70), H - 29, 1, 8))
-        self.txt(S, "EFFORT %d%%" % int(ef * 100), (x0 + 4, H - 38), self.f8)
-        S.fill((20, 20, 20), (x0 + 4, H - 16, 72, 7))
+        self.hud_bar(S, x0 + 4 * RS, H - 28 * RS, 72 * RS, 6 * RS, (ef - 0.80) / 0.32,
+                     (90, 160, 255) if not h.kicking else (255, 120, 40))
+        S.fill((255, 255, 255), (x0 + 5 * RS + int((1.0 - 0.80) / 0.32 * 70 * RS), H - 29 * RS, RS, 8 * RS))
+        self.txt(S, "EFFORT %d%%" % int(ef * 100), (x0 + 4 * RS, H - 38 * RS), self.rf8)
         e = p.energy
-        S.fill((0, 210, 90) if e > 40 else (240, 200, 0) if e > 15 else (240, 50, 40),
-               (x0 + 5, H - 15, int(e * 0.7), 5))
-        self.txt(S, "ENERGY", (x0 + 80, H - 17), self.f8)
+        self.hud_bar(S, x0 + 4 * RS, H - 16 * RS, 72 * RS, 7 * RS, e / 100.0,
+                     (0, 210, 90) if e > 40 else (240, 200, 0) if e > 15 else (240, 50, 40))
+        self.txt(S, "ENERGY", (x0 + 80 * RS, H - 17 * RS), self.rf8)
         word = ("KICK!", (255, 150, 60)) if h.kicking else ("GASSED", (255, 60, 60)) if h.bonk else \
             ("BOXED IN", (255, 90, 90)) if h.boxed else ("DRAFT -%d%%" % int(h.draft * 100), (120, 255, 140)) \
             if h.draft > 0.01 else None
         if word:
-            self.txt(S, word[0], (x0 + 118, H - 30), self.f8, word[1], center=True)
+            self.txt(S, word[0], (x0 + 118 * RS, H - 30 * RS), self.rf8, word[1], center=True)
         if h.popup and h.popup_t > 0:
-            self.txt(S, self.fit(h.popup, self.f10, 154), (x0 + 80, 44), self.f10, center=True)
+            self.txt(S, self.fit(h.popup, self.rf10, 154 * RS), (x0 + 80 * RS, 44 * RS), self.rf10, center=True)
         if race.state == "countdown":
             n = race.cd
             w = "ON YOUR MARKS" if n > 2.4 else "SET" if n > 1.2 else "GO!" if n > 0.4 else "BANG!"
-            self.txt(S, w, (x0 + 80, 62), self.f16 if len(w) > 4 else self.f24, (255, 230, 0), center=True)
+            self.txt(S, w, (x0 + 80 * RS, 62 * RS), self.rf16 if len(w) > 4 else self.rf24, (255, 230, 0), center=True)
             for j, line in enumerate(PVP_HELP.get(tag, ())):
-                self.txt(S, line, (x0 + 80, 96 + j * 11), self.f8, center=True)
+                self.txt(S, line, (x0 + 80 * RS, (96 + j * 11) * RS), self.rf8, center=True)
 
     def st_tsetup(self, dt, events):
         keys = self.keys_down(events)
@@ -7712,8 +8870,8 @@ class Game(Render):
                 return
             self.draw_race(self.low, race)
             self.low.blit(self.img(("pause",), lambda: self.make_overlay((0, 0, 0, 150))), (0, 0))
-            self.txt(self.low, "PAUSED", (LOW_W // 2, 60), self.f16, (255, 220, 0), center=True)
-            self.txt(self.low, "P resume   Q sim the rest", (LOW_W // 2, 90), self.f8, center=True)
+            self.txt(self.low, "PAUSED", (LOW_W // 2, 60 * RS), self.rf16, (255, 220, 0), center=True)
+            self.txt(self.low, "P resume   Q sim the rest", (LOW_W // 2, 90 * RS), self.rf8, center=True)
             self.present(self.low)
             return
         inp = solo_input(pygame.key.get_pressed())

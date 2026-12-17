@@ -90,33 +90,52 @@ const nums = s => s.split(',').map(Number);
 const FONTS = {}, fontOf = px => FONTS[px] || (FONTS[px] = px + 'px XCSans, Arial, sans-serif');
 const [, MX] = mk(1, 1);
 const TWO_PI = Math.PI * 2;
+// A resized sprite is drawn straight from its source (kx, ky = source pixels per pixel) and gets a canvas of its
+// own only when something draws into it: a new canvas per resize is the slow part of a race frame in the browser.
+const real = id => {
+  const s = S[id];
+  if (!s.x) {
+    const [c, x] = mk(s.w, s.h);
+    if (s.w > 0 && s.h > 0) x.drawImage(s.c, s.ox, s.oy, s.w * s.kx, s.h * s.ky, 0, 0, s.w, s.h);
+    s.c = c; s.x = x; s.ox = s.oy = 0; s.kx = s.ky = 1;
+  }
+  return s;
+};
+let TMP = null;                    // one scratch canvas, reused by mult
+const scratch = (w, h) => {
+  if (!TMP) TMP = mk(w, h);
+  const [c, x] = TMP;
+  if (c.width < w || c.height < h) { c.width = Math.max(c.width, w); c.height = Math.max(c.height, h); x.imageSmoothingEnabled = false; }
+  else x.clearRect(0, 0, w, h);
+  return TMP;
+};
 
 window.PG = {
   make(w, h, alpha) {
     const [c, x] = mk(w, h);
     if (!alpha) { x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); }
-    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 });
+    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0, kx: 1, ky: 1 });
   },
   main(w, h) {
     const c = document.getElementById('screen');
     c.width = w; c.height = h;
     const x = c.getContext('2d'); x.imageSmoothingEnabled = false;
     x.fillStyle = '#000'; x.fillRect(0, 0, w, h);
-    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 });
+    return add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0, kx: 1, ky: 1 });
   },
   free(id) { if (S[id]) { S[id] = null; freeIds.push(id); } },
   fill(id, r, g, b, a, x, y, w, h) {
     if (w <= 0 || h <= 0) return;
-    const X = S[id].x;
+    const X = real(id).x;
     if (a < 255) { X.clearRect(x, y, w, h); if (a <= 0) return; }
     X.fillStyle = rgba(r, g, b, a); X.fillRect(x, y, w, h);
   },
   mult(id, r, g, b, a) {           // fill(..., special_flags=BLEND_RGBA_MULT): tint, keep the shape's alpha
-    const s = S[id], X = s.x, [t, tx] = mk(s.c.width, s.c.height);
+    const s = real(id), X = s.x, W = s.c.width, H = s.c.height, [t, tx] = scratch(W, H);
     tx.drawImage(s.c, 0, 0);
     X.save();
-    X.globalCompositeOperation = 'multiply'; X.fillStyle = rgba(r, g, b, 255); X.fillRect(0, 0, s.c.width, s.c.height);
-    X.globalCompositeOperation = 'destination-in'; X.drawImage(t, 0, 0);
+    X.globalCompositeOperation = 'multiply'; X.fillStyle = rgba(r, g, b, 255); X.fillRect(0, 0, W, H);
+    X.globalCompositeOperation = 'destination-in'; X.drawImage(t, 0, 0, W, H, 0, 0, W, H);
     X.restore();
     if (a < 255) { X.save(); X.globalCompositeOperation = 'destination-in'; X.fillStyle = rgba(0, 0, 0, a); X.fillRect(0, 0, s.c.width, s.c.height); X.restore(); }
   },
@@ -126,36 +145,41 @@ window.PG = {
     if (sy < 0) { y -= sy; sh += sy; sy = 0; }
     sw = Math.min(sw, s.w - sx); sh = Math.min(sh, s.h - sy);
     if (sw <= 0 || sh <= 0) return;
-    const X = S[d].x;
+    const X = real(d).x;
     if (s.a !== 1) X.globalAlpha = s.a;
-    X.drawImage(s.c, s.ox + sx, s.oy + sy, sw, sh, x, y, sw, sh);
+    X.drawImage(s.c, s.ox + sx * s.kx, s.oy + sy * s.ky, sw * s.kx, sh * s.ky, x, y, sw, sh);
     if (s.a !== 1) X.globalAlpha = 1;
   },
   scale(si, di, w, h) {
-    const s = S[si], X = S[di].x;
+    const s = S[si], X = real(di).x;
     if (w <= 0 || h <= 0 || s.w <= 0 || s.h <= 0) return;
     X.imageSmoothingEnabled = false;
     if (s.a !== 1) X.globalAlpha = s.a;
-    X.drawImage(s.c, s.ox, s.oy, s.w, s.h, 0, 0, w, h);
+    X.drawImage(s.c, s.ox, s.oy, s.w * s.kx, s.h * s.ky, 0, 0, w, h);
     if (s.a !== 1) X.globalAlpha = 1;
   },
   copy(si) {
     const s = S[si], [c, x] = mk(s.w, s.h);
-    if (s.w > 0 && s.h > 0) x.drawImage(s.c, s.ox, s.oy, s.w, s.h, 0, 0, s.w, s.h);
-    return add({ c, x, w: s.w, h: s.h, a: s.a, cl: false, ox: 0, oy: 0 });
+    if (s.w > 0 && s.h > 0) x.drawImage(s.c, s.ox, s.oy, s.w * s.kx, s.h * s.ky, 0, 0, s.w, s.h);
+    return add({ c, x, w: s.w, h: s.h, a: s.a, cl: false, ox: 0, oy: 0, kx: 1, ky: 1 });
+  },
+  sized(si, w, h, alpha) {         // transform.scale with no dest: drawn from the source until drawn into
+    const s = S[si];
+    if (s.a !== 1 || w <= 0 || h <= 0 || s.w <= 0 || s.h <= 0) { const d = PG.make(w, h, alpha); PG.scale(si, d, w, h); return d; }
+    return add({ c: s.c, x: null, w, h, a: 1, cl: false, ox: s.ox, oy: s.oy, kx: s.w * s.kx / w, ky: s.h * s.ky / h });
   },
   view(si, x, y, w, h) {
     const s = S[si];
-    return add({ c: s.c, x: s.x, w, h, a: s.a, cl: false, ox: s.ox + x, oy: s.oy + y, view: true });
+    return add({ c: s.c, x: s.x, w, h, a: s.a, cl: false, ox: s.ox + x * s.kx, oy: s.oy + y * s.ky, kx: s.kx, ky: s.ky, view: true });
   },
   clip(id, on, x, y, w, h) {
-    const s = S[id], X = s.x;
+    const s = real(id), X = s.x;
     if (s.cl) { X.restore(); s.cl = false; }
     if (on) { X.save(); X.beginPath(); X.rect(x, y, w, h); X.clip(); s.cl = true; }
   },
   alpha(id, a) { S[id].a = a / 255; },
   rect(id, r, g, b, a, x, y, w, h, width) {
-    const X = S[id].x;
+    const X = real(id).x;
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
     X.fillStyle = rgba(r, g, b, a);
@@ -166,21 +190,21 @@ window.PG = {
   },
   circle(id, r, g, b, a, cx, cy, rad, width) {
     if (rad <= 0) return;
-    const X = S[id].x;
+    const X = real(id).x;
     X.beginPath();
     if (width <= 0 || width >= rad) { X.arc(cx, cy, rad, 0, TWO_PI); X.fillStyle = rgba(r, g, b, a); X.fill(); }
     else { X.arc(cx, cy, rad - width / 2, 0, TWO_PI); X.lineWidth = width; X.strokeStyle = rgba(r, g, b, a); X.stroke(); }
   },
   ellipse(id, r, g, b, a, x, y, w, h, width) {
     if (w <= 0 || h <= 0) return;
-    const X = S[id].x;
+    const X = real(id).x;
     X.beginPath(); X.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, TWO_PI);
     if (width <= 0) { X.fillStyle = rgba(r, g, b, a); X.fill(); }
     else { X.lineWidth = width; X.strokeStyle = rgba(r, g, b, a); X.stroke(); }
   },
   poly(id, r, g, b, a, pts, width) {
     const p = nums(pts); if (p.length < 6) return;
-    const X = S[id].x;
+    const X = real(id).x;
     X.beginPath(); X.moveTo(p[0], p[1]);
     for (let i = 2; i < p.length; i += 2) X.lineTo(p[i], p[i + 1]);
     X.closePath();
@@ -189,7 +213,7 @@ window.PG = {
   },
   line(id, r, g, b, a, pts, width, closed) {
     const p = nums(pts); if (p.length < 4) return;
-    const X = S[id].x, o = width % 2 ? 0.5 : 0;
+    const X = real(id).x, o = width % 2 ? 0.5 : 0;
     X.beginPath(); X.moveTo(p[0] + o, p[1] + o);
     for (let i = 2; i < p.length; i += 2) X.lineTo(p[i] + o, p[i + 1] + o);
     if (closed) X.closePath();
@@ -207,7 +231,7 @@ window.PG = {
       for (let i = 3; i < d.length; i += 4) d[i] = d[i] >= 128 ? 255 : 0;
       x.putImageData(im, 0, 0);
     }
-    return [add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0 }), w];
+    return [add({ c, x, w, h, a: 1, cl: false, ox: 0, oy: 0, kx: 1, ky: 1 }), w];
   },
   // keyboard, read by pygame.event / pygame.key
   events() { const s = KQ.join('\n'); KQ.length = 0; return s; },
