@@ -7003,6 +7003,112 @@ def gifts_text(level, track):
 SHOE_SHORT = {"xc": "all XC", "flat": "flat dry XC", "track": "track"}
 
 
+# ------------------------------------------------------------------ career charts
+CHART_TABS = ("FITNESS", "XC RACES", "TRACK PBs", "CHAMPIONSHIPS")
+ALL_SEASONS = ("XC", "TRACK", "COL", "CIN", "COUT")
+HS_YEARS = ("FR", "SO", "JR", "SR")
+COL_YEARS = ("COL FR", "COL SO", "COL JR", "COL SR", "COL GR")
+
+
+def entry_season(e):
+    """The season a log entry belongs to: from its sid, or (old or damaged entries) from its year and event."""
+    sid = e.get("sid")
+    if isinstance(sid, str) and sid.split("|")[0] in ALL_SEASONS:
+        return sid.split("|")[0]
+    y = e.get("year") if _num(e.get("year")) else 0
+    if y < 2030:
+        return "TRACK" if e.get("ev") else "XC"
+    return "COUT" if e.get("ev") else "COL"
+
+
+def chart_races(log):
+    """The races you ran, in order: no DNS, a place and a time."""
+    return [e for e in (log if isinstance(log, list) else []) if isinstance(e, dict) and not e.get("dns")
+            and _num(e.get("place")) and e["place"] > 0 and _num(e.get("time")) and e["time"] > 0]
+
+
+def _year(e):
+    return int(e["year"]) if _num(e.get("year")) else 0
+
+
+def chart_bands(races, log):
+    """(label, first index, last index) for each school year in races; years count from each phase's first in log."""
+    first = {}
+    for e in log if isinstance(log, list) else []:
+        if isinstance(e, dict):
+            ph = "HS" if entry_season(e) in ("XC", "TRACK") else "COL"
+            first[ph] = min(first.get(ph, _year(e)), _year(e))
+    bands = []
+    for i, e in enumerate(races):
+        ph = "HS" if entry_season(e) in ("XC", "TRACK") else "COL"
+        names = HS_YEARS if ph == "HS" else COL_YEARS
+        lab = names[int(clamp(_year(e) - first.get(ph, _year(e)), 0, len(names) - 1))]
+        if bands and bands[-1][0] == lab:
+            bands[-1] = (lab, bands[-1][1], i)
+        else:
+            bands.append((lab, i, i))
+    return bands
+
+
+def _meet(e):
+    return str(e.get("meet") or "a meet")
+
+
+def fit_series(races):
+    return [(i, e["fit"]) for i, e in enumerate(races) if _num(e.get("fit"))]
+
+
+def xc_series(races, g):
+    """(index among XC races, course-adjusted 5K time, season key) for each cross country race."""
+    out = []
+    for k, e in enumerate(e for e in races if entry_season(e) in ("XC", "COL")):
+        if _num(e.get("perf")):
+            t = t5k(e["perf"], g)
+        else:
+            d = e["dist"] if _num(e.get("dist")) and e["dist"] > 0 else 5000.0
+            t = e["time"] * (5000.0 / d) ** 1.06
+        out.append((k, t, "%s|%d" % (entry_season(e), _year(e))))
+    return out
+
+
+def season_best(points):
+    best, out = {}, []
+    for i, t, key in points:
+        best[key] = min(best.get(key, t), t)
+        out.append((i, best[key]))
+    return out
+
+
+def pb_events(races):
+    evs = {e["ev"] for e in races if isinstance(e.get("ev"), str)}
+    return sorted(evs, key=lambda ev: (int(ev) if ev.isdigit() else 99999, ev))
+
+
+def pb_steps(races, ev):
+    """(index among races of ev, that race's time, your best so far)."""
+    out, best = [], None
+    for k, e in enumerate(e for e in races if e.get("ev") == ev):
+        best = e["time"] if best is None else min(best, e["time"])
+        out.append((k, e["time"], best))
+    return out
+
+
+def champ_series(races):
+    return [(k, e["place"], e.get("field", 0) if _num(e.get("field")) else 0, e)
+            for k, e in enumerate(e for e in races if e.get("kind") in CHAMP_KINDS)]
+
+
+def is_title(e):
+    return isinstance(e, dict) and e.get("kind") in CHAMP_KINDS and e.get("place") == 1
+
+
+def fix_log_fit(c):
+    """Fitness on log entries must be a finite number; anything else is dropped."""
+    for e in c.get("log") if isinstance(c.get("log"), list) else []:
+        if isinstance(e, dict) and "fit" in e and not _num(e["fit"]):
+            del e["fit"]
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -7143,6 +7249,7 @@ class Game(Render):
         fix_values(c)
         fix_life(c)
         fix_shoes(c)
+        fix_log_fit(c)
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -9341,9 +9448,9 @@ class Game(Render):
                      center=True)
         go = "ENTER sit out (injured)" if c.get("injury", 0) > 0 else "ENTER race"
         shoes = "G shoes (offer!)" if c["offer"] else "G shoes"
-        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  %s  ESC save & quit" \
+        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  %s  C charts  ESC save & quit" \
             % shoes if c["phase"] == "HS" else \
-            go + "   N ESPN news   H honors   B record book   L look   %s   ESC save & quit" % shoes
+            go + "   N ESPN news   H honors   B record book   L look   %s   C charts   ESC save & quit" % shoes
         font = next((f for f in (self.f12, self.f10) if f.size(hint)[0] <= UI_W - 12), self.f8)
         self.txt(S, hint, (UI_W // 2, UI_H - 20), font, center=True)
         self.present(S)
@@ -9368,6 +9475,8 @@ class Game(Render):
         elif pygame.K_g in keys:
             self.buy_kind = "track" if self.is_track() else "xc"
             self.goto("shoes")
+        elif pygame.K_c in keys:
+            self.open_charts("hub")
         elif pygame.K_RETURN in keys and self.current_meet():
             self.msg = ""
             if c.get("injury", 0) > 0:
@@ -10219,6 +10328,7 @@ class Game(Render):
         delta = rating_from_t5k(((p.ftime * cm * sm) / fac) / (race.dist / 5000.0) ** 1.06, g) - c["rating"]
         gain = race_gain(used, delta)
         c["rating"] += gain
+        entry["fit"] = round(c["rating"], 2)      # for the career charts
         self.res["gain"] = (gain, used, delta, getattr(p, "player_sim", False))
         self.add_fatigue(RACE_FATIGUE["xc"])
         note = ""
@@ -10325,6 +10435,7 @@ class Game(Render):
             ev_rating(c["rating"], self.speed_aff(), ev)
         gain = track_gain(used, delta) * (COL_TRACK_GAIN if c["season"] in ("CIN", "COUT") else 1.0)
         c["rating"] += gain
+        entry["fit"] = round(c["rating"], 2)
         self.add_fatigue(RACE_FATIGUE[ev])
         self.meet_carry = getattr(self, "meet_carry", 0.0) + used * TRACK_CARRY[ev]
         kind = m["kind"]
@@ -10557,6 +10668,197 @@ class Game(Render):
             if ch["odds"]:
                 self.txt(S, odds_text(ch), (32, y + 46), self.f10, (255, 170, 90))
         self.txt(S, "UP/DOWN choose   ENTER choose   ESC back", (UI_W // 2, UI_H - 20), self.f12, center=True)
+
+    # ============================================================ CAREER CHARTS
+    def open_charts(self, back):
+        self.ch_back, self.ch_tab, self.ch_ev = back, 0, 0
+        self.goto("charts")
+
+    def st_charts(self, dt, events):
+        keys = self.keys_down(events)
+        self.ch_tab = getattr(self, "ch_tab", 0) % len(CHART_TABS)
+        if pygame.K_LEFT in keys or pygame.K_RIGHT in keys:
+            self.ch_tab = (self.ch_tab + (1 if pygame.K_RIGHT in keys else -1)) % len(CHART_TABS)
+        races = chart_races(self.C["log"])
+        evs = pb_events(races)
+        ev = getattr(self, "ch_ev", 0)
+        if self.ch_tab == 2 and evs and (pygame.K_UP in keys or pygame.K_DOWN in keys):
+            ev += 1 if pygame.K_DOWN in keys else -1
+        self.ch_ev = ev % len(evs) if evs else 0
+        self.draw_charts(self.ui, races, evs)
+        self.present(self.ui)
+        if pygame.K_ESCAPE in keys:
+            self.goto(getattr(self, "ch_back", "hub"))
+
+    def ch_x(self, n, box):
+        """x of point i of n across the chart, and the gap between points."""
+        if n <= 1:
+            return (lambda i: float(box.centerx)), float(box.w - 28)
+        dx = (box.w - 28) / (n - 1.0)
+        return (lambda i: box.x + 14 + i * dx), dx
+
+    def ch_bands(self, S, box, bands, x, dx):
+        """Year bands: every other one shaded, labels under the chart where they fit."""
+        for k, (lab, i0, i1) in enumerate(bands):
+            x0 = max(box.x + 1, int(x(i0) - dx / 2))
+            x1 = min(box.right - 1, int(x(i1) + dx / 2))
+            if k % 2:
+                S.fill((22, 28, 48), (x0, box.y + 1, max(1, x1 - x0), box.h - 2))
+            if k:
+                S.fill((60, 70, 100), (x0, box.y + 1, 1, box.h - 2))
+            if self.f8.size(lab)[0] <= x1 - x0 - 2:
+                self.txt(S, lab, ((x0 + x1) // 2, box.bottom + 3), self.f8, (170, 180, 205), center=True)
+
+    def ch_time_axis(self, S, box, ts):
+        """y for a time (faster at the top), with gridlines and m:ss labels."""
+        lo, hi = min(ts), max(ts)
+        span = max(hi - lo, 4.0)
+        step = max(next((v for v in (1, 2, 5, 10, 15, 30, 60, 120, 300) if span / v <= 5), 600), span / 5.0)
+        mid = (lo + hi) / 2.0
+        lo, hi = mid - span * 0.56, mid + span * 0.56
+        top, h = box.y + 8, box.h - 16
+
+        def y(t):
+            return top + (t - lo) / (hi - lo) * h
+        t = math.ceil(lo / step) * step
+        while t <= hi:
+            yy = int(y(t))
+            S.fill((36, 44, 68), (box.x + 1, yy, box.w - 2, 1))
+            self.txt(S, "%d:%02d" % (t // 60, t % 60), (box.x - 4, yy - 4), self.f8, (170, 180, 205), right=True)
+            t += step
+        return y
+
+    def ch_star(self, S, cx, cy, r=6, col=(255, 215, 0)):
+        pts = [(cx + (r if k % 2 == 0 else r * 0.45) * math.sin(k * math.pi / 5),
+                cy - (r if k % 2 == 0 else r * 0.45) * math.cos(k * math.pi / 5)) for k in range(10)]
+        pygame.draw.polygon(S, col, pts)
+
+    def draw_charts(self, S, races, evs):
+        c = self.C
+        g, log = c["gender"], c["log"]
+        self.bg_ui(S, (16, 22, 40), (24, 34, 48))
+        self.title_bar(S, "CAREER CHARTS")
+        w = UI_W // len(CHART_TABS)
+        for k, name in enumerate(CHART_TABS):
+            on = k == self.ch_tab
+            if on:
+                S.fill((50, 62, 100), (k * w + 8, 35, w - 16, 15))
+            self.txt(S, name, (k * w + w // 2, 37), self.f10, (255, 220, 0) if on else (160, 165, 190), center=True)
+        box = pygame.Rect(60, 58, 560, 234)
+        self.panel(S, box, (12, 16, 30), (90, 100, 140))
+        self.txt(S, "LEFT/RIGHT chart   UP/DOWN event   ESC back" if self.ch_tab == 2 else
+                 "LEFT/RIGHT chart   ESC back", (UI_W // 2, UI_H - 20), self.f12, center=True)
+
+        def empty(msg):
+            self.txt(S, msg, (box.centerx, box.centery - 8), self.f16, (200, 200, 210), center=True)
+        if not races:
+            empty("No races yet")
+            return
+        cap = note = ""
+        tab = self.ch_tab
+        if tab == 0:                                   # FITNESS
+            x, dx = self.ch_x(len(races), box)
+            self.ch_bands(S, box, chart_bands(races, log), x, dx)
+            pts = fit_series(races)
+            if not pts:
+                empty("No fitness history yet")
+                note = "This career was saved before races kept your fitness." if c["phase"] == "DONE" else \
+                    "Fitness history starts with your next race."
+            else:
+                ts = [t5k(f, g) for _, f in pts]
+                y = self.ch_time_axis(S, box, ts)
+                line = [(x(i), y(t)) for (i, _), t in zip(pts, ts)]
+                if len(line) > 1:
+                    pygame.draw.lines(S, (120, 220, 255), False, line, 2)
+                else:
+                    pygame.draw.circle(S, (120, 220, 255), (int(line[0][0]), int(line[0][1])), 3)
+                for i, e in enumerate(races):
+                    if is_title(e):
+                        self.ch_star(S, x(i), y(t5k(e["fit"], g)) if _num(e.get("fit")) else box.y + 10)
+                cap = "5K fitness now %s   best %s   first %s" % (fmt_time(ts[-1]), fmt_time(min(ts)), fmt_time(ts[0]))
+                if pts[0][0] > 0:
+                    e = races[pts[0][0]]
+                    note = "Fitness history starts at %s (%d)." % (_meet(e), _year(e))
+                else:
+                    note = "Stars: titles."
+        elif tab == 1:                                 # XC RACES
+            xr = [e for e in races if entry_season(e) in ("XC", "COL")]
+            pts = xc_series(races, g)
+            if not pts:
+                empty("No cross country races yet")
+            else:
+                x, dx = self.ch_x(len(xr), box)
+                self.ch_bands(S, box, chart_bands(xr, log), x, dx)
+                y = self.ch_time_axis(S, box, [t for _, t, _ in pts])
+                lines = {}
+                for (i, b), (_, _, key) in zip(season_best(pts), pts):
+                    lines.setdefault(key, []).append((x(i), y(b)))
+                for ln in lines.values():
+                    if len(ln) > 1:
+                        pygame.draw.lines(S, (255, 200, 90), False, ln, 2)
+                for (i, t, _), e in zip(pts, xr):
+                    if is_title(e):
+                        self.ch_star(S, x(i), y(t))
+                    else:
+                        pygame.draw.circle(S, (120, 220, 255), (int(x(i)), int(y(t))), 3)
+                k = min(range(len(pts)), key=lambda j: pts[j][1])
+                cap = "Best %s (course-adjusted 5K) at %s, %d" % (fmt_time(pts[k][1]), _meet(xr[k]), _year(xr[k]))
+                note = "Dots: every race, adjusted to a flat 5K.  Gold line: your season best."
+        elif tab == 2:                                 # TRACK PBs
+            if not evs:
+                empty("No track races yet")
+            else:
+                ev = evs[self.ch_ev]
+                er = [e for e in races if e.get("ev") == ev]
+                st = pb_steps(races, ev)
+                x, dx = self.ch_x(len(er), box)
+                self.ch_bands(S, box, chart_bands(er, log), x, dx)
+                y = self.ch_time_axis(S, box, [t for _, t, _ in st])
+                for k, t, b in st:
+                    pygame.draw.circle(S, (140, 150, 185), (int(x(k)), int(y(t))), 2)
+                path = []
+                for j, (k, t, b) in enumerate(st):
+                    path.append((x(k), y(b)))
+                    if j + 1 < len(st):
+                        path.append((x(st[j + 1][0]), y(b)))
+                if len(path) > 1:
+                    pygame.draw.lines(S, (255, 220, 0), False, path, 2)
+                pb = st[-1][2]
+                e = er[next(k for k, t, b in st if t == pb)]
+                cap = "%s PB %s at %s, %d   (%d races)" % (ev_label(ev), fmt_time(pb), _meet(e), _year(e), len(er))
+                note = "Event %d of %d.  Gold steps: your PB.  Dots: every race." % (self.ch_ev + 1, len(evs))
+        else:                                          # CHAMPIONSHIPS
+            ch = champ_series(races)
+            if not ch:
+                empty("No championships yet")
+            else:
+                ce = [e for _, _, _, e in ch]
+                x, dx = self.ch_x(len(ce), box)
+                self.ch_bands(S, box, chart_bands(ce, log), x, dx)
+                maxp = max(10, max(p for _, p, _, _ in ch))
+                top, h, L = box.y + 10, box.h - 20, math.log(maxp)
+
+                def y(p):
+                    return top + math.log(max(1, p)) / L * h
+                for p in (1, 3, 10, 30, 100, 300):
+                    if p <= maxp:
+                        S.fill((36, 44, 68), (box.x + 1, int(y(p)), box.w - 2, 1))
+                        self.txt(S, ordinal(p), (box.x - 4, int(y(p)) - 4), self.f8, (170, 180, 205), right=True)
+                for k, p, f, e in ch:
+                    col = (255, 215, 0) if p == 1 else (215, 215, 230) if p <= 8 else (110, 160, 255)
+                    if p == 1:
+                        self.ch_star(S, x(k), y(p))
+                    else:
+                        pygame.draw.circle(S, col, (int(x(k)), int(y(p))), 3)
+                best = min(p for _, p, _, _ in ch)
+                e = next(e for _, p, _, e in ch if p == best)
+                cap = "Titles: %d   Best: %s at %s, %d" % (sum(1 for e2 in ce if is_title(e2)), ordinal(best), _meet(e),
+                                                         _year(e))
+                note = "Stars: titles.  Silver: top 8.  Blue: the rest."
+        if cap:
+            self.txt(S, self.fit(cap, self.f10, UI_W - 20), (UI_W // 2, 309), self.f10, (230, 230, 240), center=True)
+        if note:
+            self.txt(S, self.fit(note, self.f8, UI_W - 20), (UI_W // 2, 323), self.f8, (180, 190, 215), center=True)
 
     # ============================================================ SHOES
     def shoe_rows(self):
@@ -11748,11 +12050,13 @@ class Game(Render):
                 continue
             self.txt(S, "%s/%d" % (ordinal(e["place"]), e["field"]), (420, y), self.f10, (180, 220, 255))
             self.txt(S, fmt_time(e["time"]), (500, y), self.f10)
-        self.txt(S, "UP/DOWN scroll    ENTER title", (UI_W // 2, UI_H - 18), self.f12, center=True)
+        self.txt(S, "UP/DOWN scroll    C charts    ENTER title", (UI_W // 2, UI_H - 18), self.f12, center=True)
         self.present(S)
         if pygame.K_RETURN in keys:
             self.save()
             self.goto("title")
+        elif pygame.K_c in keys:
+            self.open_charts("summary")
 
 
 def report_crash():

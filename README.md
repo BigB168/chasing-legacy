@@ -79,6 +79,17 @@ Press G on the hub to open your shoe closet. You start with team XC spikes, team
 - Meet the goal and you get a bonus and the deal renews. Miss it and the deal ends, but you keep your pairs. College money buys extra pairs on the SHOES screen: $150 for a brand pair, $250 for an elite pair.
 - The brands (Velo, Stridewell, Northpeak, Tempo Lab and Fernway) are made up. Your shoe colour stays your shoe colour. Shoes are career only: Quick Race, the Daily Challenge and Two Players don't change.
 
+## Career charts
+
+Press C on the hub, or on the career summary at the end, to open CAREER CHARTS. LEFT and RIGHT switch between four charts:
+
+- **Fitness:** your 5K fitness after every race, from your first race to your last. Each school year is a band (FR, SO, JR, SR, then your college years), and a star marks each title.
+- **XC races:** every cross country race as a dot at its course-adjusted 5K time, with a line for your season best.
+- **Track PBs:** your personal best in one event over time, drawn as steps. UP and DOWN change the event.
+- **Championships:** your place at every championship, with 1st at the top.
+
+Every race now saves your fitness at that moment. Careers saved before this update still show their races; the fitness chart says where its history starts.
+
 ## Controls
 
 | Key | What it does |
@@ -92,6 +103,7 @@ Press G on the hub to open your shoe closet. You start with team XC spikes, team
 | B | record book |
 | L | your look (on the season screen) |
 | G | shoes (on the season screen and in the race preview) |
+| C | career charts (on the season screen and the career summary) |
 | Q | quick-sim a race (in the race preview) |
 | P | pause |
 | Esc | back / save & quit |
