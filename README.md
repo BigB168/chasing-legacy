@@ -60,6 +60,10 @@ Your career now tracks three numbers, shown on the hub: `Confidence 62  Coach 55
 
 After a big race (a win, a podium or a record at a championship, your first win of the season, a close finish with a rival, or a bad day), a reporter asks you a question. You choose a HUMBLE, CONFIDENT or FIERY answer after a good race, or OWN IT, SHRUG IT OFF or MAKE EXCUSES after a bad one, and each card shows what it changes before you pick. A FIERY answer fires up the runner you named, so they get +0.5% the next time you race them, and beating them there pays off. ESC means "No comment" and changes nothing. Your answer shows up as a quote in ESPN NEWS.
 
+## Life events
+
+Before about one meet in three, pressing ENTER on the hub brings up a card first: exam week, a cold going around, a birthday party the night before the meet, a rival talking trash online, prom, midterms, a transfer rumor and more (24 in all, different in high school and college, cross country and track). Each card has two or three choices, and every choice lists what it does: fatigue, fitness, a stat, confidence, coach trust or fans. Risky choices show their odds, like `1 in 3: you catch it - Fatigue +15`. One choice on every card is marked SAFE and only changes things a little. ESC goes back to the hub and the card waits for you, even if you quit and come back. There is never a card before the first meet of a season, never two meets in a row, and no card repeats in a season.
+
 ## Controls
 
 | Key | What it does |

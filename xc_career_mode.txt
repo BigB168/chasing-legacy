@@ -6630,6 +6630,213 @@ def quote_text(text, name, after):
     return '"%s" says %s after %s.' % (t, name, after)
 
 
+# ------------------------------------------------------------------ life events
+def _ch(t, d, safe=False, odds=None, hit=None, hit_t=None):
+    return dict(t=t, d=d, safe=safe, odds=odds, hit=hit, hit_t=hit_t)
+
+
+def _ev(id_, title, text, lv, sk, *ch):
+    return dict(id=id_, title=title, text=text, lv=lv, sk=sk, ch=list(ch))
+
+
+HS, COL, BOTH = ("hs",), ("col",), ("hs", "col")
+XCO, TRK, ALL = ("xc",), ("track",), ("xc", "track")
+LIFE = [
+    _ev("exam", "Exam week", "Three tests this week and a meet on Saturday.", BOTH, ALL,
+        _ch("Study and run easy", dict(fat=-3, conf=-1), safe=True),
+        _ch("Train through it", dict(fit=0.05, fat=8, conf=-2)),
+        _ch("Skip practice to cram", dict(fat=-8, coach=-5))),
+    _ev("cold", "A cold going around", "Half the team is sniffling. You feel fine... so far.", BOTH, ALL,
+        _ch("Extra sleep and vitamins", dict(fat=-2), safe=True),
+        _ch("Train as usual", dict(fit=0.04), odds=(1, 3), hit=dict(fat=15), hit_t="you catch it"),
+        _ch("Keep your distance, keep training", dict(fit=0.02), odds=(1, 6), hit=dict(fat=12),
+            hit_t="you catch it anyway")),
+    _ev("party", "A birthday party", "Your best friend's party is the night before the meet.", HS, ALL,
+        _ch("Go, leave by nine", dict(conf=2, fat=2), safe=True),
+        _ch("Stay all night", dict(conf=4, fans=2, fat=12)),
+        _ch("Skip it", dict(coach=3, conf=-3))),
+    _ev("longrun", "The long-run invitation", "The top group asks you along on their 14-mile Sunday run.", BOTH, ALL,
+        _ch("Go, but run your own pace", dict(endurance=1, fat=4), safe=True),
+        _ch("Go and hang on", dict(endurance=2, fit=0.05, fat=12), odds=(1, 6), hit=dict(inj=1),
+            hit_t="you get hurt"),
+        _ch("Sleep in", dict(fat=-5, coach=-2))),
+    _ev("hills", "Hill repeats", "Coach adds hill repeats this week: 12 times up the steepest street in town.",
+        BOTH, XCO,
+        _ch("Do every rep", dict(hills=2, fat=10, coach=4)),
+        _ch("Do half of them", dict(hills=1, fat=4), safe=True),
+        _ch("Skip them", dict(fat=-6, coach=-6))),
+    _ev("trash", "Trash talk online", "{rival} posts that you peaked last year.", BOTH, ALL,
+        _ch("Ignore it", dict(conf=-1), safe=True),
+        _ch("Fire back", dict(conf=5, fans=5, coach=-4)),
+        _ch("Use it in practice", dict(fit=0.05, fat=8, conf=2))),
+    _ev("paper", "The local paper", "The paper wants photos at practice and an hour of your time.", HS, ALL,
+        _ch("Do the full story", dict(fans=6, conf=2, fat=4)),
+        _ch("Keep it short", dict(fans=2), safe=True),
+        _ch("Say no thanks", dict(coach=2, fans=-1))),
+    _ev("rain", "A rainy week", "It pours all week. Treadmill or run in it?", BOTH, ALL,
+        _ch("Treadmill", dict(speed=1, conf=-1), safe=True),
+        _ch("Run in it", dict(endurance=1, conf=3, fit=0.04), odds=(1, 5), hit=dict(fat=12), hit_t="you catch a cold"),
+        _ch("Take two days off", dict(fat=-8, fit=-0.04))),
+    _ev("growth", "A growth spurt", "You've grown two inches since summer. Your legs feel strange.", HS, ALL,
+        _ch("Ease off for a week", dict(fat=-4, kick=-1), safe=True),
+        _ch("Keep the full plan", dict(fit=0.04), odds=(1, 4), hit=dict(fat=15), hit_t="your knees ache"),
+        _ch("Form drills and strength", dict(kick=2, fat=5))),
+    _ev("shin", "A sore shin", "Your left shin hurts on the downhills.", BOTH, ALL,
+        _ch("Rest it two days", dict(fat=-5, fit=-0.02), safe=True),
+        _ch("Run through it", dict(fit=0.04), odds=(1, 3), hit=dict(inj=1), hit_t="shin splints"),
+        _ch("Cross-train in the pool", dict(endurance=1, fat=-2, coach=2))),
+    _ev("pasta", "Team pasta dinner", "The team is carbo-loading at a teammate's house.", BOTH, ALL,
+        _ch("Go", dict(conf=2, coach=1), safe=True),
+        _ch("Host it at your place", dict(conf=3, fans=3, fat=4)),
+        _ch("Stay home and rest", dict(fat=-3, conf=-2))),
+    _ev("prom", "Prom night", "Prom is Friday night. The meet is Saturday morning.", HS, TRK,
+        _ch("Go, home by midnight", dict(conf=2, fat=3), safe=True),
+        _ch("Stay for the after-party", dict(conf=5, fans=2, fat=14)),
+        _ch("Skip prom", dict(coach=3, conf=-3))),
+    _ev("midterms", "Midterms", "Two midterms and a lab report this week.", COL, ALL,
+        _ch("Balance both", dict(fat=2, conf=1), safe=True),
+        _ch("All-nighters and full training", dict(fit=0.04, fat=12)),
+        _ch("Drop a workout", dict(fat=-6, coach=-4))),
+    _ev("rumor", "A transfer rumor", "A message board says you're leaving at the end of the year.", COL, ALL,
+        _ch("Tell your coach it isn't true", dict(coach=3, fans=-1), safe=True),
+        _ch("Say nothing", dict(fans=4, coach=-4)),
+        _ch("Joke about it online", dict(fans=6, conf=2, coach=-6))),
+    _ev("funrun", "The kids' fun run", "The local club needs volunteers for its kids' fun run on Sunday.", BOTH, ALL,
+        _ch("Hand out water", dict(fans=2, fat=1), safe=True),
+        _ch("Run with the kids all morning", dict(fans=6, conf=2, fat=6)),
+        _ch("Pass", dict(fat=-2, coach=-1))),
+    _ev("newcoach", "A new assistant coach", "An assistant coach takes over your group with a new plan.", BOTH, ALL,
+        _ch("Buy in", dict(coach=6, fat=6)),
+        _ch("Ask questions first", dict(coach=2, conf=-1), safe=True),
+        _ch("Keep your old routine", dict(conf=3, coach=-6))),
+    _ev("heat", "A heat wave", "It's 95F all week.", BOTH, XCO,
+        _ch("Run at dawn", dict(fat=-2), safe=True),
+        _ch("Train in the heat", dict(endurance=2, fat=8), odds=(1, 6), hit=dict(fat=10), hit_t="heat exhaustion"),
+        _ch("Shorten every run", dict(fat=-6, fit=-0.04))),
+    _ev("captain", "Team captain", "Your teammates want you as captain.", BOTH, ALL,
+        _ch("Accept", dict(coach=5, conf=2, fat=4)),
+        _ch("Decline", dict(conf=-1), safe=True),
+        _ch("Share it with a senior", dict(coach=2, conf=1, fat=1))),
+    _ev("sprint", "Speed day", "The sprint coach invites you to a block-start session.", BOTH, TRK,
+        _ch("Join in", dict(speed=2, fat=6), odds=(1, 6), hit=dict(inj=1), hit_t="you tweak a hamstring"),
+        _ch("Do the drills only", dict(speed=1, fat=2), safe=True),
+        _ch("Stick to your plan", dict(coach=2))),
+    _ev("mud", "Mud week", "Storms turned the practice loop into a swamp.", BOTH, XCO,
+        _ch("Train on the muddy loop", dict(hills=2, conf=2, fat=8)),
+        _ch("Stay on the roads", dict(fat=-1), safe=True),
+        _ch("Hit the track instead", dict(speed=1, fat=3))),
+    _ev("game", "A new video game", "The game everyone's been waiting for just came out.", HS, ALL,
+        _ch("One hour a night", dict(conf=1), safe=True),
+        _ch("Play all weekend", dict(conf=3, fat=8)),
+        _ch("Hide it until after the meet", dict(coach=2, conf=-1))),
+    _ev("homecoming", "Homecoming week", "Spirit events every night and a parade before the meet.", HS, XCO,
+        _ch("Join a few events", dict(conf=2, fat=2), safe=True),
+        _ch("Go to all of it", dict(fans=4, conf=3, fat=10)),
+        _ch("Stay focused", dict(coach=3, conf=-2))),
+    _ev("psych", "The sports psychologist", "The team brings in a sports psychologist for a week.", COL, ALL,
+        _ch("Open up", dict(conf=5, coach=2, fat=2)),
+        _ch("Listen politely", dict(conf=1), safe=True),
+        _ch("Skip the sessions", dict(fat=-3, coach=-4))),
+    _ev("travel", "The early flight", "The team flies out at 5 a.m. for the meet.", COL, ALL,
+        _ch("Sleep on the plane", dict(fat=2), safe=True),
+        _ch("Stay up and study", dict(coach=2, fat=6)),
+        _ch("Stretch and walk the airport", dict(fat=-2, conf=-1))),
+]
+LIFE_BY = {e["id"]: e for e in LIFE}
+LIFE_IDS = set(LIFE_BY)
+LIFE_CHANCE = 0.5          # with never two in a row and never at a season's first meet: about one meet in three
+LIFE_KEYS = ("fit", "fat") + STAT_KEYS + ("conf", "coach", "fans")
+LIFE_NAMES = dict(fit="Fitness", fat="Fatigue", endurance="Endurance", kick="Kick", hills="Hills", speed="Speed",
+                  **VAL_NAMES)
+
+
+def life_season_key(c, year):
+    return "%s|%d" % (c["season"], year)
+
+
+def life_key(c, year):
+    """This week: season, year and meet index."""
+    return "%s|%d" % (life_season_key(c, year), c["idx"])
+
+
+def life_who(c):
+    """Whose career: the name and the career's own seed, so two careers with one name get their own weeks."""
+    return "%s|%d" % (c["name"], c.get("life_seed", 0))
+
+
+def _life_season(c, year):
+    """A new season starts with no events used."""
+    k = life_season_key(c, year)
+    if c.get("life_season") != k:
+        c["life_season"], c["life_used"], c["life_last"] = k, [], -9
+
+
+def life_due(c, year, races):
+    """Does a life event come up before this week's meet? Same career and week, same answer."""
+    _life_season(c, year)
+    idx = c["idx"]
+    if not races or idx < 1 or idx <= c["life_last"] + 1:
+        return False
+    return random.Random(stable_hash("life|%s|%s" % (life_who(c), life_key(c, year)))).random() < LIFE_CHANCE
+
+
+def life_pick(c, year, lv, sk):
+    """Which event (id), from those that fit the level and season and haven't come up this season."""
+    _life_season(c, year)
+    pool = [e["id"] for e in LIFE if lv in e["lv"] and sk in e["sk"] and e["id"] not in c["life_used"]]
+    if not pool:
+        return None
+    return random.Random(stable_hash("lifepick|%s|%s" % (life_who(c), life_key(c, year)))).choice(pool)
+
+
+def life_roll(key, i, a, b):
+    """The odds on choice i of this week's card: a in b, the same every time for the same week."""
+    return random.Random(stable_hash("liferoll|%s|%d" % (key, i))).random() < a / float(b)
+
+
+def apply_life(c, d):
+    for k, v in d.items():
+        if k == "fit":
+            c["rating"] += v
+        elif k == "fat":
+            c["fatigue"] = float(clamp(c.get("fatigue", 0.0) + v, 0.0, 100.0))
+        elif k in STAT_KEYS:
+            c[k] = clamp(c[k] + v, 0, 100)
+        elif k == "inj":
+            c["injury"] = max(c.get("injury", 0), int(v))
+    add_values(c, {k: v for k, v in d.items() if k in VAL_NAMES})
+
+
+def life_text(d):
+    """Effects in plain words: 'Fitness +0.15  Fatigue +8  Confidence -2'."""
+    bits = [("%s %+.2f" if k == "fit" else "%s %+d") % (LIFE_NAMES[k], d[k]) for k in LIFE_KEYS if k in d]
+    if d.get("inj"):
+        bits.append("out %d meet%s" % (d["inj"], "" if d["inj"] == 1 else "s"))
+    return "  ".join(bits) or "no change"
+
+
+def odds_text(ch):
+    a, b = ch["odds"]
+    return "%d in %d: %s - %s" % (a, b, ch["hit_t"], life_text(ch["hit"]))
+
+
+def fix_life(c):
+    """The life-event bits of a career, defaulted and repaired in place."""
+    u = c.get("life_used")
+    c["life_used"] = list(dict.fromkeys(x for x in (u if isinstance(u, list) else [])
+                                        if isinstance(x, str) and x in LIFE_IDS))
+    v = c.get("life_last")
+    c["life_last"] = max(-9, int(v)) if _num(v) and v == int(v) else -9
+    s = c.get("life_season")
+    c["life_season"] = s if isinstance(s, str) else ""
+    v = c.get("life_seed")
+    c["life_seed"] = v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else \
+        random.SystemRandom().randrange(1, 2 ** 31)          # not the game's random stream: worlds stay as they were
+    p = c.get("life")
+    ok = isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"] in LIFE_IDS and isinstance(p.get("key"), str)
+    c["life"] = dict(id=p["id"], key=p["key"]) if ok else None
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -6768,6 +6975,7 @@ class Game(Render):
             c["rtype"] = "Balanced"
         c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
         fix_values(c)
+        fix_life(c)
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -7830,6 +8038,7 @@ class Game(Render):
                            recruit_score=0, committed=None, college=None, flags={}, resume="hub",
                            col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, ghosts={}, **type_stats(rtype))
         fix_values(self.career)
+        fix_life(self.career)
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -8800,7 +9009,8 @@ class Game(Render):
         S.blit(self.icon("trophy"), (506, 287))
         self.txt(S, "Records held: %d" % held, (520, 288), self.f8, REC_COL if held else (200, 200, 200))
         if self.msg:
-            self.txt(S, self.msg[:80], (UI_W // 2, UI_H - 42), self.f10, (255, 170, 90), center=True)
+            self.txt(S, self.fit(self.msg, self.f10, UI_W - 12), (UI_W // 2, UI_H - 42), self.f10, (255, 170, 90),
+                     center=True)
         go = "ENTER sit out (injured)" if c.get("injury", 0) > 0 else "ENTER race"
         hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  ESC save & quit" \
             if c["phase"] == "HS" else go + "   N ESPN news   H honors   B record book   L look   ESC save & quit"
@@ -8829,6 +9039,8 @@ class Game(Render):
             self.msg = ""
             if c.get("injury", 0) > 0:
                 self.sit_out_meet()
+            elif self.life_week():
+                self.goto("life")                 # this week's life event first
             else:
                 self.begin_meet()
 
@@ -9918,6 +10130,90 @@ class Game(Render):
                                                          effects_text(FIRED_LOSE).replace("  ", ", ")),
                          (32, y + 54), self.f8, (255, 170, 90))
         self.txt(S, "UP/DOWN choose   ENTER answer   ESC no comment", (UI_W // 2, UI_H - 20), self.f12, center=True)
+
+    # ============================================================ LIFE EVENTS
+    def life_week(self):
+        """This week's life-event card (its id), made and saved when it comes due; None when there isn't one."""
+        c = self.C
+        Y = self.cal_year()
+        key = life_key(c, Y)
+        p = c.get("life")
+        if p and p["key"] != key:
+            c["life"] = p = None                   # a card from a week that's gone
+        if p:
+            return p["id"]
+        m = self.current_meet()
+        races = not (self.is_track() and not self.meet_entries(m))
+        if not life_due(c, Y, races):
+            return None
+        eid = life_pick(c, Y, "hs" if c["phase"] == "HS" else "col", "track" if self.is_track() else "xc")
+        if eid:
+            c["life"] = dict(id=eid, key=key)
+            c["resume"] = "hub"
+            self.save()
+        return eid
+
+    def life_rival(self):
+        riv = self.C.get("rivals") or {}
+        r = next((riv[k] for k in RIVAL_ORDER if k in riv and not riv[k].get("gone")), None)
+        return r["n"] if r else "A runner from across town"
+
+    def st_life(self, dt, events):
+        keys = self.keys_down(events)
+        p = self.C.get("life")
+        if not p:
+            self.goto("hub")
+            return
+        e = LIFE_BY[p["id"]]
+        self.sel = min(self.sel, len(e["ch"]) - 1)
+        go = self.menu_nav(keys, len(e["ch"]))
+        self.draw_life(self.ui, e)
+        self.present(self.ui)
+        if pygame.K_ESCAPE in keys:
+            self.goto("hub")                       # the card waits for you
+        elif go:
+            self.choose_life(self.sel)
+
+    def choose_life(self, i):
+        c = self.C
+        _life_season(c, self.cal_year())
+        p = c["life"]
+        e = LIFE_BY[p["id"]]
+        ch = e["ch"][i]
+        apply_life(c, ch["d"])
+        msg = "%s: %s" % (e["title"], life_text(ch["d"]))
+        if ch["odds"]:
+            if life_roll(life_who(c) + "|" + p["key"], i, *ch["odds"]):
+                apply_life(c, ch["hit"])
+                msg += " - %s: %s" % (ch["hit_t"], life_text(ch["hit"]))
+            else:
+                msg += " - you got away with it"
+        c["life_used"] = c["life_used"] + [e["id"]]
+        c["life_last"] = c["idx"]
+        c["life"] = None
+        c["resume"] = "hub"
+        self.save()
+        self.goto("hub")
+        self.msg = msg
+
+    def draw_life(self, S, e):
+        self.bg_ui(S, (34, 26, 20), (16, 30, 40))
+        self.title_bar(S, e["title"].upper())
+        text = e["text"].format(rival=self.life_rival())
+        for k, line in enumerate(self.wrap(text, self.f12, UI_W - 60)[:2]):
+            self.txt(S, line, (30, 46 + k * 16), self.f12, (255, 236, 200))
+        for i, ch in enumerate(e["ch"]):
+            y = 98 + i * 74
+            on = i == self.sel
+            self.panel(S, (20, y, UI_W - 40, 70), (40, 50, 80) if on else (22, 26, 44),
+                       (255, 220, 0) if on else (90, 90, 120))
+            self.txt(S, ch["t"], (32, y + 6), self.f12, (255, 220, 0) if on else (240, 240, 240))
+            if ch["safe"]:
+                self.txt(S, "SAFE", (UI_W - 32, y + 8), self.f8, (150, 220, 255), right=True)
+            self.txt(S, life_text(ch["d"]), (32, y + 28), self.f10, (170, 240, 170))
+            if ch["odds"]:
+                self.txt(S, odds_text(ch), (32, y + 46), self.f10, (255, 170, 90))
+        self.txt(S, "UP/DOWN choose   ENTER choose   ESC back", (UI_W // 2, UI_H - 20), self.f12, center=True)
 
     # ============================================================ RESULTS SCREEN
     def st_results(self, dt, events):
