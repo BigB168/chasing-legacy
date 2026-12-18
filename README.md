@@ -90,6 +90,12 @@ Press C on the hub, or on the career summary at the end, to open CAREER CHARTS. 
 
 Every race now saves your fitness at that moment. Careers saved before this update still show their races; the fitness chart says where its history starts.
 
+## Achievements
+
+Forty badges to collect, in five rows of eight: Racing, Career, Training & Story, Modes and Legacy. Open ACHIEVEMENTS from the title menu, or press A on the hub. Arrow keys move between badges, and each one shows how to earn it and, once earned, the date and the runner who earned it.
+
+When you earn a badge, a banner slides in at the top of the screen for three seconds (never during a race). Badges belong to the game, not one career: they stay when you start a new career. Careers saved before this update get the badges they already earned, quietly, the first time you open them.
+
 ## Controls
 
 | Key | What it does |
@@ -104,6 +110,7 @@ Every race now saves your fitness at that moment. Careers saved before this upda
 | L | your look (on the season screen) |
 | G | shoes (on the season screen and in the race preview) |
 | C | career charts (on the season screen and the career summary) |
+| A | achievements (on the season screen; also on the title menu) |
 | Q | quick-sim a race (in the race preview) |
 | P | pause |
 | Esc | back / save & quit |

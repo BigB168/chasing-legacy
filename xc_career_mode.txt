@@ -2421,6 +2421,7 @@ def load_extras():
         if not isinstance(d.get(k), dict):
             d[k] = {}
     d["ghosts"] = fix_mode_ghosts(d.get("ghosts"))
+    d["badges"] = fix_badges(d.get("badges"))
     return d
 
 
@@ -4693,6 +4694,14 @@ class PixelFont:
 class Render:
     # ------------------------------------------------------------ basics
     def present(self, surf):
+        if self.toasts and self.state not in NO_TOAST:
+            if self.toast_t is None:
+                self.toast_t = self.t
+            elif self.t - self.toast_t >= TOAST_SECS:
+                self.toasts.pop(0)
+                self.toast_t = self.t if self.toasts else None
+            if self.toasts:
+                self.draw_toast(surf, self.toasts[0])
         pygame.transform.scale(surf, (WIN_W, WIN_H), self.win)
 
     def txt(self, S, s, pos, font=None, col=(255, 255, 255), center=False, right=False, shadow=True):
@@ -6827,6 +6836,7 @@ def fix_life(c):
                                         if isinstance(x, str) and x in LIFE_IDS))
     v = c.get("life_last")
     c["life_last"] = max(-9, int(v)) if _num(v) and v == int(v) else -9
+    c["life_n"] = _int(c.get("life_n"))            # life-event choices made, for the badges
     s = c.get("life_season")
     c["life_season"] = s if isinstance(s, str) else ""
     v = c.get("life_seed")
@@ -7109,6 +7119,214 @@ def fix_log_fit(c):
             del e["fit"]
 
 
+# =====================================================================
+#            ACHIEVEMENTS: 40 badges, earned once ever, kept in the extras save
+# =====================================================================
+ACH_GROUPS = ("RACING", "CAREER", "TRAINING & STORY", "MODES", "LEGACY")
+_ACH = (
+    ("RACING", (
+        ("win", "First win", "Win a race: career, Quick Race or Daily Challenge.", "1ST"),
+        ("sub17", "Sub-17 5K (girls 20)", "Run 5,000 m under 17:00 in a career race. Girls: under 20:00.", "17"),
+        ("sub16", "Sub-16 5K (girls 19)", "Run 5,000 m under 16:00 in a career race. Girls: under 19:00.", "16"),
+        ("sub15", "Sub-15 5K (girls 18)", "Run 5,000 m under 15:00 in a career race. Girls: under 18:00.", "15"),
+        ("by10", "Runaway", "Win a race by 10 seconds or more.", "+10"),
+        ("neg", "Negative split", "Run the second half of a race (1,500 m or longer) faster than the first.", "NEG"),
+        ("photo", "By a nose", "Come out ahead in a photo finish.", "CAM"),
+        ("ghost", "Ghost buster", "Beat the ghost of your best run.", "GHO"))),
+    ("CAREER", (
+        ("state", "State champion", "Win a state title in cross country or track.", "ST"),
+        ("nxn", "NXN All-American", "Finish in the top 25 at NXN.", "NXN"),
+        ("ncaa_aa", "NCAA All-American", "Earn All-American honors at an NCAA championship.", "AA"),
+        ("ncaa", "NCAA champion", "Win an NCAA title: cross country, indoor or outdoor.", "NC"),
+        ("team", "Team title", "Your team wins State, NXN, your conference or the NCAA meet.", "TM"),
+        ("unbeaten", "Undefeated season", "Win every race of a season (4 races or more).", "W"),
+        ("rivals", "Clean sweep", "Beat each of your three rivals at least once in the same school year.", "3R"),
+        ("record", "Record breaker", "Break a record in the record book.", "REC"))),
+    ("TRAINING & STORY", (
+        ("altitude", "Thin air", "Finish every week of an altitude camp without getting hurt.", "ALT"),
+        ("healthy", "Iron legs", "Race a whole season (4 races or more) without missing a meet hurt.", "FIT"),
+        ("iv10", "Media darling", "Answer 10 post-race interviews.", "MIC"),
+        ("coach", "Coach's favorite", "Have coach trust above 80 at every race of a season (4 races or more).", "C80"),
+        ("conf", "Fearless", "Reach 90 confidence.", "90"),
+        ("life10", "Life happens", "Make 10 life-event choices.", "LIF"),
+        ("fired", "Backed it up", "Beat the runner you called out in an interview.", "VS"),
+        ("closet", "Shoe closet", "Own 8 pairs of shoes at once.", "8"))),
+    ("MODES", (
+        ("gold", "Daily gold", "Beat the gold time in a Daily Challenge.", "AU"),
+        ("streak", "Week streak", "Finish the Daily Challenge 7 days in a row.", "7D"),
+        ("daily10", "Daily regular", "Finish 10 Daily Challenges.", "10"),
+        ("two", "Two-player win", "Finish first in a Two Players race.", "2P"),
+        ("twophoto", "Too close to call", "A Two Players race decided by a photo finish between the players.", "P2"),
+        ("snow", "Snow day", "Finish a Quick Race in snow.", "SNO"),
+        ("upset", "Upset", "Win a Quick Race against a Tougher field.", "UP"),
+        ("long", "Long haul", "Finish a 10K or 10,000 m in Quick Race.", "10K"))),
+    ("LEGACY", (
+        ("top", "Big time", "Sign with a top college program.", "D1"),
+        ("sponsor", "Sponsored", "Sign a sponsor deal.", "$"),
+        ("fans", "Fan favorite", "Reach 100 fans.", "100"),
+        ("paid", "Paid", "Earn $1,000 from sponsors in one career.", "$1K"),
+        ("hold3", "Record holder", "Hold 3 records at the same time.", "x3"),
+        ("natrec", "National record", "Break a national or collegiate record.", "NAT"),
+        ("hof", "Hall of Famer", "Finish a career and enter the Hall of Fame.", "HOF"),
+        ("legacy", "New high", "Beat your best legacy score with a finished career.", "TOP"))),
+)
+ACH = tuple(dict(id=i, grp=grp, name=n, how=h, glyph=gl) for grp, rows in _ACH for i, n, h, gl in rows)
+ACH_BY = {a["id"]: a for a in ACH}
+SUB_LIMITS = {"sub17": (1020.0, 1200.0), "sub16": (960.0, 1140.0), "sub15": (900.0, 1080.0)}   # boys, girls (s)
+TEAM_TITLES = ("state", "nxn", "c_conf", "ncaa")
+SEASON_MIN = 4          # races in a season for the season badges
+NEG_MIN = 1500          # metres: shorter races don't count for a negative split
+GROUP_COL = {"RACING": (240, 190, 50), "CAREER": (80, 150, 240), "TRAINING & STORY": (90, 200, 120),
+             "MODES": (190, 110, 230), "LEGACY": (235, 90, 80)}
+TOAST_SECS = 3.0        # each new badge's banner
+NO_TOAST = ("race", "mrace", "photo")      # never over a race (or its photo finish)
+
+
+def fix_badges(b):
+    """{id: {"d", "who", "cid"}} from the extras save: known ids with dict values only, every field a short str."""
+    out = {}
+    for k, v in (b.items() if isinstance(b, dict) else []):
+        if k in ACH_BY and isinstance(v, dict):
+            out[k] = {f: (v[f] if isinstance(v.get(f), str) else "")[:n] for f, n in (("d", 10), ("who", 30), ("cid", 16))}
+    return out
+
+
+def new_cid():
+    """A career's id, for the badges it earned (not the game's random stream: careers play the same)."""
+    try:
+        return os.urandom(4).hex()
+    except (NotImplementedError, OSError):
+        return "%08x" % (int(datetime.datetime.now().timestamp() * 1000) & 0xffffffff)
+
+
+def fix_cid(c):
+    v = c.get("cid")
+    if not (isinstance(v, str) and 1 <= len(v) <= 16 and v.isalnum() and v.isascii()):
+        c["cid"] = new_cid()
+
+
+def _is_5k(e):
+    if e.get("ev"):
+        return e["ev"] == "5000"
+    if "dist" in e:
+        return e["dist"] == 5000
+    return entry_season(e) == "XC"
+
+
+def career_proven(c, held=(), current=None):
+    """The badges a career's log, honors and values prove. held: the levels of the records you hold now;
+    current: the season key ("XC|2027") still being run, or None. Damaged parts prove nothing."""
+    c = c if isinstance(c, dict) else {}
+    out = set()
+    log = c.get("log") if isinstance(c.get("log"), list) else []
+    raced = chart_races(log)
+    if any(e["place"] == 1 and _num(e.get("field")) and e["field"] >= 2 for e in raced):
+        out.add("win")
+    g = c.get("gender")
+    if g in ("M", "F"):
+        for k, lim in SUB_LIMITS.items():
+            if any(_is_5k(e) and round(e["time"], 1) < lim[g == "F"] for e in raced):
+                out.add(k)
+    honors = [h for h in (c.get("honors") if isinstance(c.get("honors"), list) else []) if isinstance(h, str)]
+    for k, starts in (("state", ("XC State Champion", "Track State Champion")), ("nxn", ("NXN All-American",)),
+                      ("ncaa_aa", ("NCAA All-American", "NCAA Indoor All-American", "NCAA Outdoor All-American")),
+                      ("ncaa", ("NCAA Champion", "NCAA Indoor Champion", "NCAA Outdoor Champion"))):
+        if any(h.startswith(starts) for h in honors):
+            out.add(k)
+    if any(e.get("kind") in TEAM_TITLES and e.get("tplace") == 1 and _num(e.get("nteams")) and e["nteams"] >= 2
+           for e in raced):
+        out.add("team")
+    seasons, years = {}, {}
+    for e in log:
+        sid = e.get("sid") if isinstance(e, dict) else None
+        parts = sid.split("|") if isinstance(sid, str) else []
+        if len(parts) == 3:
+            seasons.setdefault(parts[0] + "|" + parts[1], []).append(e)
+            years.setdefault(parts[1], []).append(e)
+    for key, es in seasons.items():
+        ran = chart_races(es)
+        if key == current or len(ran) < SEASON_MIN:
+            continue
+        if all(e["place"] == 1 for e in ran):
+            out.add("unbeaten")
+        if not any(e.get("dns") for e in es):
+            out.add("healthy")
+        if all(_num(e.get("coach")) and e["coach"] > 80 for e in ran):
+            out.add("coach")
+    for es in years.values():
+        beat = set()
+        for e in chart_races(es):
+            if isinstance(e.get("beat"), list):
+                beat.update(x for x in e["beat"] if isinstance(x, str))
+        if beat >= set(RIVAL_ORDER):
+            out.add("rivals")
+    held = list(held) if isinstance(held, (list, tuple)) else []
+    if held:
+        out.add("record")
+    if len(held) >= 3:
+        out.add("hold3")
+    if "nat" in held or "coll" in held:
+        out.add("natrec")
+    for k, key, need in (("iv10", "quote_n", 10), ("conf", "conf", 90), ("life10", "life_n", 10),
+                         ("fans", "peak_fans", 100), ("paid", "earned", 1000)):
+        if _num(c.get(key)) and c[key] >= need:
+            out.add(k)
+    if isinstance(c.get("shoes"), list) and len(c["shoes"]) >= 8:
+        out.add("closet")
+    col = c.get("college") if isinstance(c.get("college"), dict) else {}
+    for name in (c.get("committed"), col.get("name")):
+        if isinstance(name, str) and name in COLLEGE and COLLEGE[name]["tier"] == 1:
+            out.add("top")
+    if isinstance(c.get("sponsor"), dict):
+        out.add("sponsor")
+    return out
+
+
+def _daily_dates(ex):
+    d = ex.get("daily") if isinstance(ex, dict) and isinstance(ex.get("daily"), dict) else {}
+    return {day for day in (_iso_date(str(k).split("|")[0]) for k, v in d.items()
+                            if isinstance(v, dict) and "best" in v) if day is not None}
+
+
+def daily_longest(ex):
+    """The longest run of days in a row with a Daily Challenge finish (either division)."""
+    days, best = _daily_dates(ex), 0
+    for day in days:
+        if day - datetime.timedelta(days=1) in days:
+            continue
+        n = 1
+        while day + datetime.timedelta(days=n) in days:
+            n += 1
+        best = max(best, n)
+    return best
+
+
+def extras_proven(ex):
+    """The badges the Daily Challenge history proves."""
+    out = set()
+    d = ex.get("daily") if isinstance(ex, dict) and isinstance(ex.get("daily"), dict) else {}
+    if any(isinstance(v, dict) and v.get("medal") == "gold" for v in d.values()):
+        out.add("gold")
+    if daily_longest(ex) >= 7:
+        out.add("streak")
+    if len(_daily_dates(ex)) >= 10:
+        out.add("daily10")
+    return out
+
+
+def neg_split(trace, dist, ftime):
+    """True when a finished run (NEG_MIN or longer, every 50 m mark recorded) ran its second half faster."""
+    if dist < NEG_MIN or ftime <= 0 or len(trace) != int(math.ceil(dist / GHOST_STEP)) - 1:
+        return False
+    pts = [(0.0, 0.0)] + [(GHOST_STEP * (k + 1), t) for k, t in enumerate(trace)] + [(float(dist), ftime)]
+    half = dist / 2.0
+    for (d0, t0), (d1, t1) in zip(pts, pts[1:]):
+        if d0 <= half <= d1 and d1 > d0:
+            th = t0 + (t1 - t0) * (half - d0) / (d1 - d0)
+            return ftime - th < th
+    return False
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -7176,6 +7394,9 @@ class Game(Render):
         self.mode, self.ms, self.mres, self.mspec, self.mcareer, self.mpreview = None, None, None, None, None, None
         self.mbest = None
         self.photo = None          # dict(a, b, pa, pb, gap, next, t, humans) while a photo finish plays
+        self.res = None
+        self.toasts, self.toast_t = [], None    # badges waiting for their banner; when the shown one started
+        self.earned_now = set()    # badges awarded this session, even if the extras file couldn't be written
         self.dcache, self.dday, self.dlast = {}, None, (None, False)
         self.vignette = self.make_vignette()
         load_color_csv()
@@ -7217,6 +7438,7 @@ class Game(Render):
                     json.dump({"career": self.career, "world": self.world.d}, f)
             except OSError:
                 pass
+            self.career_badges()
 
     def load(self):
         try:
@@ -7225,6 +7447,7 @@ class Game(Render):
             self.career = d["career"]
             self.world = World(d["world"])
             self.migrate()
+            self.career_badges(quiet=True)      # what an older career already proves, without a banner each
             return True
         except (OSError, ValueError, KeyError):
             return False
@@ -7250,6 +7473,7 @@ class Game(Render):
         fix_life(c)
         fix_shoes(c)
         fix_log_fit(c)
+        fix_cid(c)
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -7701,19 +7925,178 @@ class Game(Render):
         self.next_after = "hub"
         self.goto("training")
 
+    # ============================================================ ACHIEVEMENTS: awarding
+    def earn(self, ids, who, cid="", quiet=False):
+        """Award the badges not yet earned (unknown ids ignored); returns the new ones, which get a banner
+        unless quiet. Kept in the extras save, so careers and modes share them."""
+        ids = [i for i in dict.fromkeys(ids) if i in ACH_BY]
+        if not ids:
+            return []
+        ex = load_extras()
+        new = [i for i in ids if i not in ex["badges"] and i not in self.earned_now]
+        if not new:
+            return []
+        self.earned_now.update(new)
+        for i in new:
+            ex["badges"][i] = {"d": today_str(), "who": str(who)[:30], "cid": str(cid)[:16]}
+        save_extras(ex)
+        if not quiet:
+            self.toasts += new
+        return new
+
+    def career_earn(self, ids, quiet=False):
+        c = self.C
+        return self.earn(ids, c.get("name", ""), c.get("cid", ""), quiet)
+
+    def career_badges(self, quiet=False):
+        """Everything the career proves now (its log, honors, values and the records you hold)."""
+        c = self.C
+        if not c or not self.world:
+            return []
+        cur = None if c.get("season_over") or c.get("phase") == "DONE" else "%s|%d" % (c.get("season"), self.cal_year())
+        held = [r.get("lvl") for r in self.records_held()]
+        return self.career_earn(career_proven(c, held, cur), quiet)
+
+    def mode_who(self):
+        if self.mode == "quick":
+            return self.mcareer["name"] if self.ms and self.ms.get("level") == "career" and self.mcareer else "Quick Race"
+        return {"daily": "Daily Challenge", "two": "Two Players"}.get(self.mode, "Quick Race")
+
+    def log_marks(self, entry, rivals):
+        """What a race adds to its log entry for the badges: your coach trust and the rivals you beat."""
+        entry["coach"] = round(self.C["coach"], 1)
+        entry["beat"] = [kind for kind, _, won in rivals if won]
+
+    def race_badges(self, order, humans, mode):
+        """The badges one finished race earns (mode: career, quick, daily or two)."""
+        race, out = self.race, set()
+        lead = order[0] if order else None
+        won = lead is not None and lead in humans and lead.ftime > 0
+        if won and mode in ("career", "quick", "daily") and len(order) >= 2:
+            out.add("win")
+            if order[1].ftime > 0 and order[1].ftime - lead.ftime >= 10.0:
+                out.add("by10")
+        if len(humans) == 1 and not getattr(humans[0], "player_sim", False) and \
+                neg_split(race.trace, race.dist, humans[0].ftime):
+            out.add("neg")
+        if mode == "two" and won:
+            out.add("two")
+        if mode == "quick" and humans and humans[0].ftime > 0:
+            if race.wx.get("kind") == "snow":
+                out.add("snow")
+            if _metres(race.dist, 0) >= 10000:
+                out.add("long")
+            if won and self.ms and self.ms.get("field") == 2:
+                out.add("upset")
+        b = (self.res or {}).get("best") if mode == "career" else self.mbest
+        if b and b.get("chased") and b.get("better") and b.get("old") is not None:
+            out.add("ghost")
+        if mode == "career":
+            recs = self.world.d.get("records", {})
+            for r in (self.res or {}).get("records") or []:
+                if r.get("mine"):
+                    out.add("record")
+                    if recs.get(r.get("key"), {}).get("lvl") in ("nat", "coll"):
+                        out.add("natrec")
+            if str((self.res or {}).get("fired", "")).startswith("You backed it up"):
+                out.add("fired")
+        return out
+
+    # ============================================================ ACHIEVEMENTS: the screen and the banner
+    def open_badges(self, back):
+        self.earn(extras_proven(load_extras()), "Daily Challenge", quiet=True)   # Daily results from before badges
+        self.bd_back, self.bd_sel = back, 0
+        self.goto("badges")
+
+    def st_badges(self, dt, events):
+        keys = self.keys_down(events)
+        if pygame.K_ESCAPE in keys:
+            self.goto(self.bd_back)
+            return
+        r, k = divmod(self.bd_sel, 8)
+        if pygame.K_LEFT in keys:
+            k = (k - 1) % 8
+        if pygame.K_RIGHT in keys:
+            k = (k + 1) % 8
+        if pygame.K_UP in keys:
+            r = (r - 1) % len(ACH_GROUPS)
+        if pygame.K_DOWN in keys:
+            r = (r + 1) % len(ACH_GROUPS)
+        self.bd_sel = r * 8 + k
+        self.draw_badges(self.ui, load_extras()["badges"])
+        self.present(self.ui)
+
+    def draw_badge(self, S, cx, cy, a, earned):
+        """A badge: ribbons, a ring in its group's colour (grey while locked) and its glyph."""
+        col = GROUP_COL[a["grp"]] if earned else (95, 95, 108)
+        dark = shade(col, 0.45)
+        for dx in (-7, 3):
+            pygame.draw.polygon(S, shade(col, 0.75), [(cx + dx, cy + 8), (cx + dx + 5, cy + 8), (cx + dx + 5, cy + 22),
+                                                      (cx + dx + 2, cy + 19), (cx + dx, cy + 22)])
+        pygame.draw.circle(S, shade(col, 1.25) if earned else col, (cx, cy), 16)
+        pygame.draw.circle(S, col, (cx, cy), 14)
+        pygame.draw.circle(S, dark, (cx, cy), 11)
+        if earned:
+            pygame.draw.line(S, shade(col, 1.5), (cx - 9, cy - 8), (cx - 4, cy - 12))
+        font = self.f10 if self.f10.size(a["glyph"])[0] <= 20 else self.f8
+        self.txt(S, a["glyph"], (cx, cy - font.get_linesize() // 2 + 1), font,
+                 (255, 255, 255) if earned else (150, 150, 160), center=True)
+
+    def draw_badges(self, S, got):
+        self.bg_ui(S)
+        self.title_bar(S, "ACHIEVEMENTS")
+        n = sum(1 for a in ACH if a["id"] in got)
+        self.txt(S, "%d / %d" % (n, len(ACH)), (UI_W - 14, 9), self.f12, (255, 230, 120), right=True)
+        for r, grp in enumerate(ACH_GROUPS):
+            y = 58 + r * 44
+            self.txt(S, grp, (12, y - 4), self.f8, GROUP_COL[grp])
+            for k in range(8):
+                i = r * 8 + k
+                a = ACH[i]
+                cx = 152 + k * 60
+                if i == self.bd_sel:
+                    pygame.draw.rect(S, (255, 220, 0), (cx - 21, y - 20, 42, 44), 2)
+                self.draw_badge(S, cx, y, a, a["id"] in got)
+        a = ACH[self.bd_sel]
+        e = got.get(a["id"])
+        self.panel(S, (10, 276, UI_W - 20, 62))
+        self.txt(S, a["name"], (22, 281), self.f16, (255, 220, 0) if e else (200, 200, 210))
+        self.txt(S, a["grp"], (UI_W - 22, 284), self.f8, GROUP_COL[a["grp"]], right=True)
+        self.txt(S, a["how"], (22, 303), self.f10, (235, 235, 245))
+        if e:
+            when = "Earned %s" % e["d"] if e["d"] else "Earned"
+            line = when + (" by %s" % e["who"] if e["who"] else "")
+            self.txt(S, line, (22, 320), self.f10, (140, 235, 140))
+        else:
+            self.txt(S, "Not earned yet", (22, 320), self.f10, (170, 170, 180))
+        self.txt(S, "ARROWS choose   ESC back", (UI_W // 2, UI_H - 18), self.f10, (200, 200, 200), center=True)
+
+    def draw_toast(self, S, bid):
+        """The banner for a badge just earned, across the top."""
+        a = ACH_BY.get(bid)
+        if a is None:
+            return
+        w = S.get_width()
+        S.fill((20, 22, 36), (0, 0, w, 40))
+        S.fill(GROUP_COL[a["grp"]], (0, 38, w, 2))
+        S.fill((255, 220, 0), (0, 0, w, 1))
+        self.draw_badge(S, 26, 17, a, True)
+        self.txt(S, "ACHIEVEMENT: %s" % a["name"], (52, 4), self.f16, (255, 220, 0))
+        self.txt(S, self.fit(a["how"], self.f8, w - 60), (52, 25), self.f8, (220, 220, 230))
+
     # ============================================================ TITLE
     def st_title(self, dt, events):
         keys = self.keys_down(events)
         has_save = os.path.exists(SAVE_PATH)
         opts = ["New Career", "Continue Career" if has_save else "(no saved career)", "Quick Race",
-                "Daily Challenge", "Two Players", "How to Play", "Quit"]
+                "Daily Challenge", "Two Players", "Achievements", "How to Play", "Quit"]
         S = self.ui
         self.draw_title_scene(S, self.t)
         self.txt(S, "CHASING LEGACY", (UI_W // 2, 20), self.f36, (255, 230, 80), center=True)
         self.txt(S, "4 years of HS cross country & track  >  NCAA D1", (UI_W // 2, 66), self.f16, center=True)
         for i, o in enumerate(opts):
             col = (255, 220, 0) if i == self.sel else (240, 240, 240)
-            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, 92 + i * 18), self.f16, col)
+            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, 90 + i * 15), self.f16, col)
         self.present(S)
         if self.menu_nav(keys, len(opts)):
             if self.sel == 0:
@@ -7734,8 +8117,10 @@ class Game(Render):
             elif self.sel == 4:
                 self.open_mode_setup("two")
             elif self.sel == 5:
-                self.goto("help")
+                self.open_badges("title")
             elif self.sel == 6:
+                self.goto("help")
+            elif self.sel == 7:
                 pygame.quit()
                 sys.exit()
 
@@ -7758,8 +8143,8 @@ class Game(Render):
             "SEASONS",
             "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year."
             " Summer: home or altitude camp.",
-            "- R rankings, N ESPN NEWS, O offers, L your look. Q in a preview = quick-sim."
-            " Your best run comes back as a ghost.",
+            "- R rankings, N ESPN NEWS, O offers, L your look, A achievements. Q in a preview: quick-sim."
+            " Ghost: your best run.",
             "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
             "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
             "- Daily Challenge: the same race for everyone each day. Beat the bronze, silver and gold times; keep a streak.",
@@ -8178,14 +8563,17 @@ class Game(Render):
         self.mres = dict(order=race.finish_sim(), humans=[h.r for h in race.humans])
         ex = load_extras()
         self.mbest = self.keep_mode_best(race, ex)
+        got = self.race_badges(self.mres["order"], self.mres["humans"], self.mode)
         if self.mode == "daily":
             d = self.dday
             self.dlast = record_daily(ex, d["date"], d["gender"], self.mres["humans"][0].ftime, d["targets"])
             save_extras(ex)
+            self.earn(got | extras_proven(ex), self.mode_who())
             self.after_race("dresult", self.mres["order"])
             return
         if self.mbest and self.mbest["better"]:
             save_extras(ex)
+        self.earn(got, self.mode_who())
         self.after_race("mresults", self.mres["order"])
 
     def pace_text(self, r, dist, track):
@@ -8472,6 +8860,7 @@ class Game(Render):
         fix_values(self.career)
         fix_life(self.career)
         fix_shoes(self.career)
+        fix_cid(self.career)
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -9109,6 +9498,7 @@ class Game(Render):
             c["injury"] = s["out"]                    # after the season break, which heals injuries
         elif s["stage"] == "done" and s["week"] >= CAMP_LEN:
             c["alt_legs"] = ALT_LEGS_MEETS
+            self.career_earn({"altitude"})
         self.save()
 
     def summer_title(self, s):
@@ -9448,9 +9838,9 @@ class Game(Render):
                      center=True)
         go = "ENTER sit out (injured)" if c.get("injury", 0) > 0 else "ENTER race"
         shoes = "G shoes (offer!)" if c["offer"] else "G shoes"
-        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  %s  C charts  ESC save & quit" \
-            % shoes if c["phase"] == "HS" else \
-            go + "   N ESPN news   H honors   B record book   L look   %s   C charts   ESC save & quit" % shoes
+        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  %s  C charts  A badges" \
+            "  ESC save & quit" % shoes if c["phase"] == "HS" else \
+            go + "   N ESPN news   H honors   B record book   L look   %s   C charts   A badges   ESC save & quit" % shoes
         font = next((f for f in (self.f12, self.f10) if f.size(hint)[0] <= UI_W - 12), self.f8)
         self.txt(S, hint, (UI_W // 2, UI_H - 20), font, center=True)
         self.present(S)
@@ -9477,6 +9867,8 @@ class Game(Render):
             self.goto("shoes")
         elif pygame.K_c in keys:
             self.open_charts("hub")
+        elif pygame.K_a in keys:
+            self.open_badges("hub")
         elif pygame.K_RETURN in keys and self.current_meet():
             self.msg = ""
             if c.get("injury", 0) > 0:
@@ -10087,6 +10479,13 @@ class Game(Render):
             self.photo = None
             self.goto(nxt)
             return
+        got = {"photo"} if ph["a"] in humans else set()
+        if ph["a"] in humans and ph["b"] in humans:
+            got.add("twophoto")
+        if nxt == "results":
+            self.career_earn(got)
+        else:
+            self.earn(got, self.mode_who())
         self.photo = dict(ph, next=nxt, t=0.0, humans=humans)
         self.goto("photo")
 
@@ -10321,6 +10720,7 @@ class Game(Render):
                                             self.res["records"])
         self.apply_story(self.res["story"])
         self.res["fired"] = self.settle_fired(order, p)
+        self.log_marks(entry, self.res["rivals"])
         self.set_interview([self.res["story"]], m["kind"] in CHAMP_KINDS)
         c["fresh"] = False
         c["alt_legs"] = max(0, c.get("alt_legs", 0) - 1)
@@ -10389,6 +10789,7 @@ class Game(Render):
         newoff = self.refresh_offers()
         if newoff:
             self.msg = "NEW OFFERS: " + ", ".join(newoff[:4]) + ("..." if len(newoff) > 4 else "")
+        self.career_earn(self.race_badges(order, [p], "career"))
         self.save()
         self.after_race("results", order, self.C.get("rivals", {}))
 
@@ -10469,9 +10870,11 @@ class Game(Render):
         self.res["story"] = st
         self.apply_story(st)
         self.res["fired"] = self.settle_fired(order, p)
+        self.log_marks(entry, self.res["rivals"])
         self.meet_stories = getattr(self, "meet_stories", []) + [st]
         if self.ev_i + 1 >= len(self.meet_events):          # the meet's last event: at most one interview
             self.set_interview(self.meet_stories, kind in CHAMP_KINDS)
+        self.career_earn(self.race_badges(order, [p], "career"))
         self.after_race("results", order, self.C.get("rivals", {}))
 
     def college_track_result(self, kind, ev, place, t, Y, note):
@@ -10643,6 +11046,7 @@ class Game(Render):
             else:
                 msg += " - you got away with it"
         c["life_used"] = c["life_used"] + [e["id"]]
+        c["life_n"] = c.get("life_n", 0) + 1
         c["life_last"] = c["idx"]
         c["life"] = None
         c["resume"] = "hub"
