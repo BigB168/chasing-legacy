@@ -544,6 +544,25 @@ def fmt_time(s):
     return "%d:%04.1f" % (m, t - m * 60)
 
 
+def fmt_time_dp(s, dp):
+    """A time to `dp` decimals: "52.318", "15:42.318" (rounded first, so 59.9996 shows as 1:00.000)."""
+    s = round(max(0.0, float(s)), dp)
+    if s < 60:
+        return "%.*f" % (dp, s)
+    m = int(s // 60)
+    return "%d:%0*.*f" % (m, dp + 3, dp, s - m * 60)
+
+
+def fmt_time3(s):
+    """Thousandths: only the photo finish shows these."""
+    return fmt_time_dp(s, 3)
+
+
+def fmt_clock2(s):
+    """Hundredths at any length, for the photo finish's time scale."""
+    return fmt_time_dp(s, 2)
+
+
 def parse_time(txt):
     txt = (txt or "").strip()
     if not txt:
@@ -1781,6 +1800,62 @@ def best_line(b):
     if b.get("chased"):
         return "NEW COURSE BEST - beat your ghost by %.1fs" % gap
     return "NEW COURSE BEST - %.1fs faster than your old best" % gap
+
+
+PHOTO_GAP = 0.20        # a finish this close (judged in thousandths) gets a photo finish
+PHOTO_TOP = 10          # ...if the place is in the top 10 (or the other runner is your rival, or a player)
+PHOTO_ROLL = 2.5        # seconds for the camera picture to roll in from the right
+PHOTO_JUDGE = 0.8       # seconds for the judge's line to slide to each torso; then the stamp
+PHOTO_SPAN = 0.30       # the picture shows at least this many seconds of the finish
+PHOTO_CHEST = 17        # px from the left of a photo-finish sprite (3x, facing left) to the front of the chest
+
+
+def photo_pair(order, humans, is_rival=None):
+    """The closest finish worth a photo: dict(a, b, pa, pb, gap) with a ahead of b and 1-based places in the
+    race's real order, or None. A human and the runner just ahead or behind, within PHOTO_GAP, for a top-10 place
+    or against a rival; two players against each other at any place. None after a quick-sim."""
+    if any(getattr(h, "player_sim", False) for h in humans):
+        return None
+    best = None
+
+    def consider(i, j, any_place):
+        nonlocal best
+        i, j = min(i, j), max(i, j)
+        a, b = order[i], order[j]
+        if a.ftime <= 0 or b.ftime <= 0:
+            return
+        gap = b.ftime - a.ftime
+        if round(gap, 3) > PHOTO_GAP or not (any_place or i < PHOTO_TOP):
+            return
+        if best is None or gap < best["gap"]:
+            best = dict(a=a, b=b, pa=i + 1, pb=j + 1, gap=gap)
+    idx = [order.index(h) for h in humans if h in order]
+    for k in idx:
+        for j in (k - 1, k + 1):
+            if 0 <= j < len(order):
+                other = order[j]
+                consider(k, j, other in humans or bool(is_rival and is_rival(other)))
+    if len(idx) == 2:
+        consider(idx[0], idx[1], True)
+    return best
+
+
+def photo_name(r, humans):
+    """`YOU`, a player's tag (`P1`), or `J. MARTINEZ`."""
+    if r in humans:
+        return "YOU" if len(humans) == 1 else (r.tag or "P%d" % (humans.index(r) + 1))
+    parts = str(r.name).split()
+    if len(parts) < 2:
+        return str(r.name).upper()
+    return ("%s. %s" % (parts[0][0], parts[-1])).upper()
+
+
+def photo_stamp(ph, humans):
+    """`4. YOU 15:42.318   5. J. MARTINEZ 15:42.391   by 0.073`."""
+    a, b = ph["a"], ph["b"]
+    return "%d. %s %s   %d. %s %s   by %.3f" % (ph["pa"], photo_name(a, humans), fmt_time3(a.ftime), ph["pb"],
+                                               photo_name(b, humans), fmt_time3(b.ftime),
+                                               round(b.ftime, 3) - round(a.ftime, 3))
 
 
 def own_ghost_label(g):
@@ -6402,6 +6477,7 @@ class Game(Render):
         self.meet_events, self.meet_results, self.ev_i, self.cel_i = [], [], 0, 0
         self.mode, self.ms, self.mres, self.mspec, self.mcareer, self.mpreview = None, None, None, None, None, None
         self.mbest = None
+        self.photo = None          # dict(a, b, pa, pb, gap, next, t, humans) while a photo finish plays
         self.dcache, self.dday, self.dlast = {}, None, (None, False)
         self.vignette = self.make_vignette()
         load_color_csv()
@@ -7226,11 +7302,11 @@ class Game(Render):
             d = self.dday
             self.dlast = record_daily(ex, d["date"], d["gender"], self.mres["humans"][0].ftime, d["targets"])
             save_extras(ex)
-            self.goto("dresult")
+            self.after_race("dresult", self.mres["order"])
             return
         if self.mbest and self.mbest["better"]:
             save_extras(ex)
-        self.goto("mresults")
+        self.after_race("mresults", self.mres["order"])
 
     def pace_text(self, r, dist, track):
         if r.ftime <= 0:
@@ -9083,6 +9159,124 @@ class Game(Render):
         if race.state == "post" and race.post <= 0:
             self.finish_race(race.finish_sim())
 
+    # ============================================================ PHOTO FINISH
+    def after_race(self, nxt, order, rivals=None):
+        """On to the results screen `nxt`, by way of a photo finish when the finish was close enough."""
+        humans = [h.r for h in self.race.humans]
+        ph = photo_pair(order, humans, (lambda r: bool(r.rv) and r.rv in rivals) if rivals else None)
+        if ph is None:
+            self.photo = None
+            self.goto(nxt)
+            return
+        self.photo = dict(ph, next=nxt, t=0.0, humans=humans)
+        self.goto("photo")
+
+    def st_photo(self, dt, events):
+        ph = self.photo
+        keys = self.keys_down(events)
+        if ph is None or any(k in keys for k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE)):
+            nxt = ph["next"] if ph else "title"
+            self.photo = None
+            self.goto(nxt)
+            return
+        ph["t"] += dt
+        self.draw_photo(self.ui, ph)
+        self.present(self.ui)
+
+    def photo_runner(self, r, frame):
+        """Your side-view runner at 3x, facing left the way a finish camera sees it."""
+        style = r.style or hair_style(r.name, r.female)
+        key = ("photo_run", tuple(r.prim), tuple(r.sec), r.skin, r.hair, r.shoe, r.female, style, frame)
+
+        def make():
+            im = make_side_runner(r.prim, r.sec, SKINS[r.skin], HAIRS[r.hair], SHOES[r.shoe], frame, r.female, style)
+            w, h = im.get_size()
+            out = pygame.Surface((w, h), pygame.SRCALPHA)
+            for x in range(w):                      # mirrored a column at a time (the browser has no flip)
+                out.blit(im, (w - 1 - x, 0), (x, 0, 1, h))
+            return pygame.transform.scale(out, (w * 3, h * 3))
+        return self.img(key, make)
+
+    def photo_backdrop(self, w, h):
+        """The camera's dark picture: the still background smeared into faint horizontal streaks."""
+        def make():
+            im = pygame.Surface((w, h))
+            im.fill((16, 18, 26))
+            rng = random.Random(7)
+            for y in range(0, h, 3):
+                v = rng.randint(18, 40)
+                im.fill((v, v + 2, v + 10), (0, y, w, 2 if rng.random() < 0.3 else 1))
+            return im
+        return self.img(("photo_bg", w, h), make)
+
+    def draw_photo(self, S, ph):
+        """The finish-line camera picture: time runs left to right, so the first runner is on the left."""
+        self.bg_ui(S)
+        y = self.title_bar(S, "PHOTO FINISH", self.f16)
+        a, b, t = ph["a"], ph["b"], ph["t"]
+        box = pygame.Rect(24, y + 8, UI_W - 48, 228)
+        lo, hi = a.ftime - 0.08, b.ftime + 0.08
+        if hi - lo < PHOTO_SPAN:
+            pad = (PHOTO_SPAN - (hi - lo)) / 2
+            lo, hi = lo - pad, hi + pad
+        roll = clamp(t / PHOTO_ROLL, 0.0, 1.0)
+        ox = int(round((1.0 - (1.0 - (1.0 - roll) ** 3)) * box.w))     # eased in from the right
+
+        def X(tt):
+            return box.x + ox + 40 + int(round((tt - lo) / (hi - lo) * (box.w - 80)))
+        S.fill((6, 6, 10), box)
+        S.set_clip(box)
+        S.blit(self.photo_backdrop(box.w, box.h), (box.x + ox, box.y))
+        line_y = box.bottom - 46
+        S.fill((236, 236, 236), (box.x + ox, line_y, box.w, 5))           # the finish line, seen along its length
+        S.fill((40, 34, 30), (box.x + ox, line_y + 5, box.w, 9))
+        sy = box.bottom - 26
+        S.fill((200, 200, 200), (box.x + ox, sy, box.w, 1))
+        for k in range(int(math.ceil(lo * 100)), int(math.floor(hi * 100)) + 1):
+            x = X(k / 100.0)
+            big = k % 10 == 0
+            S.fill((220, 220, 220), (x, sy, 1, 9 if big else (6 if k % 5 == 0 else 3)))
+            if big:
+                self.txt(S, fmt_clock2(k / 100.0), (x, sy + 11), self.f8, (200, 210, 230), center=True)
+        humans = ph["humans"]
+        near = a if a in humans else b
+        for r, frame in sorted(((a, 2), (b, 6)), key=lambda q: q[0] is near):
+            im = self.photo_runner(r, frame)
+            fy = line_y + (4 if r is near else -14)
+            x = X(r.ftime) - PHOTO_CHEST                                # the front of the chest on its time
+            S.blit(im, (x, fy - im.get_height()))
+            col = (255, 220, 0) if r in humans else (235, 235, 235)
+            ty = fy - im.get_height() + 6                               # names beside the heads: leader left
+            if r is a:
+                self.txt(S, photo_name(r, humans), (x + 2, ty), self.f10, col, right=True)
+            else:
+                self.txt(S, photo_name(r, humans), (x + im.get_width() - 2, ty), self.f10, col)
+        jt = t - PHOTO_ROLL
+        if jt > 0:
+            xa, xb = X(a.ftime), X(b.ftime)
+            u1 = clamp(jt / PHOTO_JUDGE, 0.0, 1.0)
+            u2 = clamp((jt - PHOTO_JUDGE) / PHOTO_JUDGE, 0.0, 1.0)
+            e1, e2 = 1 - (1 - u1) ** 2, 1 - (1 - u2) ** 2
+            x1 = int(lerp(box.right, xa, e1))
+            S.fill((230, 40, 40), (x1, box.y, 2, line_y - box.y))
+            if u1 >= 1:
+                self.txt(S, fmt_time3(a.ftime), (xa - 4, line_y - 13), self.f10, (255, 120, 120), right=True)
+            if u2 > 0:
+                x2 = int(lerp(xa, xb, e2))
+                S.fill((255, 60, 60), (x2, box.y, 2, line_y - box.y))
+                if u2 >= 1:
+                    self.txt(S, fmt_time3(b.ftime), (xb + 5, line_y - 13), self.f10, (255, 120, 120))
+        S.set_clip(None)
+        pygame.draw.rect(S, (150, 150, 160), box, 1)
+        stamped = t >= PHOTO_ROLL + 2 * PHOTO_JUDGE + 0.2
+        if stamped:
+            sb = pygame.Rect(40, box.bottom + 10, UI_W - 80, 30)
+            self.panel(S, sb, (40, 10, 14), (230, 40, 40))
+            self.txt(S, self.fit(photo_stamp(ph, humans), self.f12, sb.w - 16), (UI_W // 2, sb.y + 9), self.f12,
+                     (255, 236, 200), center=True)
+        self.txt(S, "ENTER continue" if stamped else "ENTER skip", (UI_W // 2, UI_H - 22), self.f10,
+                 (200, 200, 200), center=True)
+
     # ============================================================ RESULTS PROCESSING
     def keep_best(self, race):
         """Save your run as the ghost of your best here when it is faster (or the first); what changed, for the
@@ -9219,7 +9413,7 @@ class Game(Render):
         if newoff:
             self.msg = "NEW OFFERS: " + ", ".join(newoff[:4]) + ("..." if len(newoff) > 4 else "")
         self.save()
-        self.goto("results")
+        self.after_race("results", order, self.C.get("rivals", {}))
 
     def refresh_offers(self):
         c = self.C
@@ -9292,7 +9486,7 @@ class Game(Render):
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, ev)
         self.res["best"] = self.keep_best(self.race)
-        self.goto("results")
+        self.after_race("results", order, self.C.get("rivals", {}))
 
     def college_track_result(self, kind, ev, place, t, Y, note):
         """College qualifying, advancing and NCAA honors for one race; returns the results note."""

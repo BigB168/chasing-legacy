@@ -46,6 +46,10 @@ The race screen is drawn at twice the detail it was: runners with shading, bib n
 
 The game remembers your real run on every course and distance (cross country, and each track event indoors and out). The next time you race there, the CHASE line on the race preview starts on **YOUR BEST**, and your old self runs beside you as a pale blue ghost labelled with the season it ran (`YOU '27`). It runs your real splits, surges and fades included. Beat it and the results say `NEW COURSE BEST - beat your ghost by 6.2s`. Quick Race keeps your best for each course and distance (switch the ghost off on the setup screen), and the Daily Challenge runs today's best with you. Quick-simmed races and Two Players don't record a ghost.
 
+## Photo finish
+
+When you finish within two tenths of a second of the runner just ahead or behind you, for a top-10 place or against one of your rivals, the race goes to the camera. The finish-line picture rolls in, a judge's line slides to each runner's chest, and the result is stamped in thousandths: `4. YOU 15:42.318   5. J. MARTINEZ 15:42.391   by 0.073`. It happens in Quick Race and the Daily Challenge too, and in Two Players whenever the two of you finish that close. Press ENTER to skip it.
+
 ## Controls
 
 | Key | What it does |
