@@ -1,6 +1,6 @@
-# Chasing Legacy
+# Cross The Country
 
-A pixel-art running career game: four years of high school cross country and track, then NCAA Division I.
+A pixel-art running game. Its career mode, Chasing Legacy, is four years of high school cross country and track, then NCAA Division I.
 Race, train, chase records, get recruited and sign with a college.
 
 ## Play

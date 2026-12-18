@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =====================================================================
-  CHASING LEGACY  -  First-person pixel cross country & track career
+  CROSS THE COUNTRY  -  First-person pixel cross country & track (career mode: Chasing Legacy)
 =====================================================================
   4 HIGH SCHOOL YEARS (fall 2026 - spring 2030)
     Every year:  Cross country (fall)  +  Track (spring)
@@ -2926,6 +2926,99 @@ def title_offsets(t):
     return [int(t * v) % 640 for v in TITLE_HILL_SPEEDS]
 
 
+# Title logo: chunky block letters, 7 wide and 9 tall with 2-px strokes; only the letters of the name.
+LOGO_GLYPHS = {ch: tuple(rows.split("|")) for ch, rows in (
+    ("C", ".######|#######|##.....|##.....|##.....|##.....|##.....|#######|.######"),
+    ("R", "######.|#######|##...##|#######|######.|##.##..|##..##.|##..###|##...##"),
+    ("O", ".#####.|#######|##...##|##...##|##...##|##...##|##...##|#######|.#####."),
+    ("S", ".######|#######|##.....|#######|.######|.....##|.....##|#######|######."),
+    ("T", "#######|#######|..###..|..###..|..###..|..###..|..###..|..###..|..###.."),
+    ("H", "##...##|##...##|##...##|#######|#######|##...##|##...##|##...##|##...##"),
+    ("E", "#######|#######|##.....|######.|######.|##.....|##.....|#######|#######"),
+    ("U", "##...##|##...##|##...##|##...##|##...##|##...##|##...##|#######|.#####."),
+    ("N", "##...##|###..##|####.##|#######|##.####|##..###|##...##|##...##|##...##"),
+    ("Y", "##...##|##...##|###.###|.#####.|..###..|..###..|..###..|..###..|..###.."))}
+LOGO_TOP, LOGO_BIG = "CROSS THE", "COUNTRY"
+LOGO_INK, LOGO_SIDE, LOGO_GOLD, LOGO_LANE = (10, 14, 44), (20, 40, 110), (255, 230, 80), (190, 30, 36)
+LOGO_ICE = ((255, 255, 255), (255, 255, 255), (220, 246, 255), (190, 236, 255), (150, 220, 255),
+            (110, 196, 255), (80, 166, 245), (60, 130, 230), (44, 96, 210))
+TITLE_MENU_Y = 92                             # first title menu line, under the logo
+
+
+def logo_mask(text, k):
+    """White-on-clear mask of text in the block letters at whole-pixel scale k, one column between letters."""
+    w = sum(4 if ch == " " else 7 for ch in text) + len(text) - 1
+    m = pygame.Surface((w * k, 9 * k), pygame.SRCALPHA)
+    x = 0
+    for ch in text:
+        if ch != " ":
+            for y, row in enumerate(LOGO_GLYPHS[ch]):
+                for cx, c in enumerate(row):
+                    if c == "#":
+                        m.fill((255, 255, 255, 255), ((x + cx) * k, y * k, k, k))
+        x += (4 if ch == " " else 7) + 1
+    return m
+
+
+def logo_tint(mask, col):
+    s = mask.copy()
+    s.fill((col[0], col[1], col[2], 255), special_flags=pygame.BLEND_RGBA_MULT)
+    return s
+
+
+def logo_bands(mask, cols):
+    """The mask filled with hard horizontal colour bands, top to bottom: each band is a strip of a tinted
+    copy, so it needs only plain blits (the web build's stand-in ignores blend modes on blit)."""
+    w, h = mask.get_size()
+    g = pygame.Surface((w, h), pygame.SRCALPHA)
+    for i, c in enumerate(cols):
+        y0, y1 = h * i // len(cols), h * (i + 1) // len(cols)
+        g.blit(logo_tint(mask, c), (0, y0), (0, y0, w, y1 - y0))
+    return g
+
+
+def logo_lean(surf, step):
+    """Lean the letters right: every `step` rows up from the bottom move one pixel right."""
+    w, h = surf.get_size()
+    out = pygame.Surface((w + (h - 1) // step, h), pygame.SRCALPHA)
+    for y in range(h):
+        out.blit(surf, ((h - 1 - y) // step, y), (0, y, w, 1))
+    return out
+
+
+def logo_word(dest, mask, fill, x, y, depth=0):
+    """A word with a 2-px dark outline and, with depth, a dark blue block edge down and to the right."""
+    edge, side = logo_tint(mask, LOGO_INK), logo_tint(mask, LOGO_SIDE)
+    ring = [(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3) if dx or dy]
+    for i in range(depth, 0, -1):
+        for dx, dy in ring:
+            dest.blit(edge, (x + i + dx, y + i + dy))
+    for i in range(depth, 0, -1):
+        dest.blit(side, (x + i, y + i))
+    for dx, dy in ring:
+        dest.blit(edge, (x + dx, y + dy))
+    dest.blit(fill, (x, y))
+
+
+def make_title_logo():
+    """The title logo on a clear strip as wide as the screen: CROSS THE small and gold over a big leaning
+    COUNTRY in ice blue, on a red running lane with speed streaks trailing off to the left."""
+    top, big = logo_lean(logo_mask(LOGO_TOP, 2), 3), logo_lean(logo_mask(LOGO_BIG, 5), 3)
+    S = pygame.Surface((UI_W, 84), pygame.SRCALPHA)
+    bx, by = (UI_W - big.get_width()) // 2 + 6, 30
+    S.fill(LOGO_LANE, (0, by + 14, UI_W, 22))
+    for y in (by + 14, by + 34):
+        S.fill((245, 245, 245), (0, y, UI_W, 2))
+    for y, ln, col in ((by + 6, 90, LOGO_GOLD), (by + 20, 140, (255, 255, 255)),
+                       (by + 28, 110, (255, 255, 255)), (by + 40, 70, LOGO_GOLD)):
+        for seg in range(4):
+            x1 = bx - 8 - seg * (ln // 4 + 6)
+            S.fill(col, (x1 - ln // 5, y, ln // 5, 2 if seg < 2 else 1))
+    logo_word(S, big, logo_bands(big, LOGO_ICE), bx, by, depth=3)
+    logo_word(S, top, logo_bands(top, [LOGO_GOLD]), bx - 4, by - 24)
+    return S
+
+
 RUN_BOB = (0, 1, 0, -1, 0, 1, 0, -1, 0)      # body height per pose (+1 = lower): low in mid-stance, high in flight
 
 
@@ -4748,6 +4841,9 @@ class Render:
             t = y / UI_H
             S.fill((int(lerp(top[0], bot[0], t)), int(lerp(top[1], bot[1], t)),
                     int(lerp(top[2], bot[2], t))), (0, y, UI_W, 4))
+
+    def title_logo(self):
+        return self.img("title_logo", make_title_logo)
 
     def img(self, key, maker):
         r = self.cache.get(key)
@@ -7495,7 +7591,7 @@ class Game(Render):
     def __init__(self):
         pygame.init()
         self.win = pygame.display.set_mode((WIN_W, WIN_H))
-        pygame.display.set_caption("Chasing Legacy - Cross Country & Track")
+        pygame.display.set_caption("Cross The Country")
         self.low = pygame.Surface((LOW_W, LOW_H))
         self.ui = pygame.Surface((UI_W, UI_H))
         self.split = pygame.Surface((LOW_W, LOW_H))     # two players: each half is the middle of one view
@@ -8467,15 +8563,15 @@ class Game(Render):
     def st_title(self, dt, events):
         keys = self.keys_down(events)
         has_save = os.path.exists(SAVE_PATH)
-        opts = ["New Career", "Continue Career" if has_save else "(no saved career)", "Quick Race",
+        opts = ["Chasing Legacy: New Career", "Chasing Legacy: Continue" if has_save else "Chasing Legacy: (no save)",
+                "Quick Race",
                 "Daily Challenge", "Two Players", "Achievements", "Hall of Fame", "How to Play", "Quit"]
         S = self.ui
         self.draw_title_scene(S, self.t)
-        self.txt(S, "CHASING LEGACY", (UI_W // 2, 20), self.f36, (255, 230, 80), center=True)
-        self.txt(S, "4 years of HS cross country & track  >  NCAA D1", (UI_W // 2, 66), self.f16, center=True)
+        S.blit(self.title_logo(), (0, 0))
         for i, o in enumerate(opts):
             col = (255, 220, 0) if i == self.sel else (240, 240, 240)
-            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, 90 + i * 15), self.f16, col)
+            self.txt(S, ("> " if i == self.sel else "  ") + o, (40, TITLE_MENU_Y + i * 15), self.f16, col)
         self.present(S)
         if self.menu_nav(keys, len(opts)):
             if self.sel == 0:
@@ -12859,8 +12955,8 @@ def report_crash():
         try:
             import ctypes
             ctypes.windll.user32.MessageBoxW(
-                None, "Chasing Legacy hit an error and has to close.\n\n%s\nSaved to: %s" % (msg[-1500:], log),
-                "Chasing Legacy - error", 0x10)
+                None, "Cross The Country hit an error and has to close.\n\n%s\nSaved to: %s" % (msg[-1500:], log),
+                "Cross The Country - error", 0x10)
         except Exception:
             pass
     else:

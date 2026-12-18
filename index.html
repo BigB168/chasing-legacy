@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chasing Legacy</title>
-<meta name="claude:search" content="Chasing Legacy: a pixel-art cross country and track career game that runs in the browser. Race as a high school runner through invitationals, state and Nike Cross Nationals, pick track events, get recruited and run NCAA cross country. Includes weekly rankings and an ESPN NEWS screen with the leaderboard week by week. Keyboard controlled, like a retro sports career mode.">
+<title>Cross The Country</title>
+<meta name="claude:search" content="Cross The Country: a pixel-art cross country and track game that runs in the browser. In its Chasing Legacy career mode, race as a high school runner through invitationals, state and Nike Cross Nationals, pick track events, get recruited and run NCAA cross country. Includes weekly rankings and an ESPN NEWS screen with the leaderboard week by week. Keyboard controlled, like a retro sports career mode.">
 <style>
 :root{color-scheme:dark;--ink:#f2f0ea;--dim:#a9b0c8;--gold:#ffc400;--panel:#141a33}
 *{box-sizing:border-box;min-width:0}
@@ -43,16 +43,15 @@ button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);
 <body>
 
 <div id="frame">
-  <canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Chasing Legacy game screen"></canvas>
+  <canvas id="screen" width="1280" height="720" tabindex="0" aria-label="Cross The Country game screen"></canvas>
   <div class="cover" id="loading">
-    <h2>CHASING LEGACY</h2>
+    <h2>CROSS THE COUNTRY</h2>
     <p id="step">Starting up&hellip;</p>
     <div class="bar" role="progressbar" aria-label="Loading"><i id="fill"></i></div>
     <p class="hint">First visit downloads about 14 MB. After that it loads faster.</p>
   </div>
   <div class="cover" id="start" hidden>
-    <h2>CHASING LEGACY</h2>
-    <p>High school cross country &amp; track, then NCAA D1.</p>
+    <h2>CROSS THE COUNTRY</h2>
     <p id="saveinfo"></p>
     <button id="play">Click to play</button>
     <ul class="keys">
