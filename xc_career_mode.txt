@@ -1902,6 +1902,7 @@ class Runner:
         self.retarget = rng.uniform(5, 30)
         self.lane = None
         self.perf = None
+        self.boost = 1.0           # race-day speed on top of the rating (a runner fired up by your interview)
         self.e0 = 1.0          # planned base effort (AI and quick-sim)
         self.eff = 1.0         # effort right now
         self.db = 0.0          # energy drain at 100% effort on flat ground, per second
@@ -1955,6 +1956,7 @@ class Race:
                 r.vb = self.dist / ev_time(r.rating, gender, ev) * wmul
             else:
                 r.vb = self.dist / xc_flat_time(r.rating, gender, self.dist) * wmul
+            r.vb *= r.boost
             if not r.player:
                 for _ in range(rng.randint(0, 2) if not ev or int(ev) >= 1500 else 0):
                     s = rng.uniform(0.2, 0.75) * self.dist
@@ -6411,6 +6413,223 @@ def fix_summer(s, c):
     return out
 
 
+# ------------------------------------------------------------------ career values and interviews
+VAL_START = 50.0          # confidence and coach trust start (and coach trust restarts with a new coach) here
+CONF_SPEED = 0.003        # race day: -0.3% at confidence 0, +0.3% at 100
+COACH_SPAN = 0.10         # training gains x0.9 at coach trust 0, x1.1 at 100
+CONF_BACK = 0.10          # confidence moves this share of the way back to 50 each week
+FANS_FADE = 0.05          # fans fade this share each week
+QUOTES_MAX = 20           # quotes kept for ESPN NEWS
+
+
+def _val(v, lo, hi, default):
+    return float(clamp(v, lo, hi)) if _num(v) else default
+
+
+def _count(v):
+    return int(v) if _num(v) and v >= 0 else 0
+
+
+def fix_values(c):
+    """Confidence, coach trust, fans and the interview bits of a career, defaulted and repaired in place."""
+    c["conf"] = _val(c.get("conf"), 0.0, 100.0, VAL_START)
+    c["coach"] = _val(c.get("coach"), 0.0, 100.0, VAL_START)
+    c["fans"] = _val(c.get("fans"), 0.0, float("inf"), 0.0)
+    c["peak_fans"] = max(c["fans"], _val(c.get("peak_fans"), 0.0, float("inf"), 0.0))
+    c["iv"] = fix_iv(c.get("iv"))
+    f = c.get("fired")
+    ok = isinstance(f, (list, tuple)) and len(f) == 2 and _num(f[0]) and f[0] == int(f[0]) and isinstance(f[1], str)
+    c["fired"] = [int(f[0]), f[1]] if ok else None
+    q = c.get("quotes")
+    q = [[int(x[0]), x[1]] for x in (q if isinstance(q, list) else [])
+         if isinstance(x, (list, tuple)) and len(x) == 2 and _num(x[0]) and x[0] == int(x[0])
+         and isinstance(x[1], str)]
+    c["quotes"] = q[-QUOTES_MAX:]
+    c["quote_n"] = max([_count(c.get("quote_n"))] + [x[0] for x in c["quotes"]])
+    c["quote_seen"] = min(_count(c.get("quote_seen")), c["quote_n"])
+    c["iv_prev"] = c.get("iv_prev") is True
+
+
+def conf_mult(conf):
+    """Race-day speed from confidence."""
+    return 1.0 + (conf - 50.0) / 50.0 * CONF_SPEED
+
+
+def coach_mult(coach):
+    """Training gains from coach trust."""
+    return 1.0 + (coach - 50.0) / 50.0 * COACH_SPAN
+
+
+def add_values(c, d):
+    """Add a change (dict of conf, coach, fans) to a career, kept in range; peak fans follow."""
+    c["conf"] = float(clamp(c["conf"] + d.get("conf", 0), 0.0, 100.0))
+    c["coach"] = float(clamp(c["coach"] + d.get("coach", 0), 0.0, 100.0))
+    c["fans"] = float(max(0.0, c["fans"] + d.get("fans", 0)))
+    c["peak_fans"] = max(c["peak_fans"], c["fans"])
+
+
+FIRED_BOOST = 0.005       # a runner you called out runs this much faster in your next race together
+FIRED_WIN = dict(conf=6, fans=6)     # ...and beating them there
+FIRED_LOSE = dict(conf=-8, fans=-4)  # ...or losing to them
+IV_CLOSE = 2.0            # a rival head-to-head decided by less than this many seconds is a story
+
+
+def expected_place(order, p):
+    """Where the field's ratings put you: 1 + the runners rated above you."""
+    return 1 + sum(1 for r in order if r is not p and r.rating > p.rating)
+
+
+def bad_race(place, exp):
+    """Picked for the top 20 and finished at least twice as far back (and 3+ places down)."""
+    return exp <= 20 and place >= 2 * exp and place >= exp + 3
+
+
+def result_changes(st):
+    """Confidence and fans a race result brings by itself."""
+    conf = (4 if st["win"] else 0) + (3 if st["pr"] else 0) - (5 if st["bad"] else 0)
+    fans = 10 if st["champ"] and st["win"] else 4 if st["champ"] and st["top3"] else 2 if st["win"] else 0
+    return dict(conf=conf, fans=fans + (8 if st["record"] else 0))
+
+
+def week_tick(c):
+    """A week goes by: confidence drifts back toward 50, fans fade."""
+    c["conf"] = round(c["conf"] + (VAL_START - c["conf"]) * CONF_BACK, 3)
+    c["fans"] = round(c["fans"] * (1.0 - FANS_FADE), 3)
+
+
+# post-race interviews: three answers, each with what it does (shown on the card before you pick)
+IV_GOOD = [("HUMBLE", dict(coach=5, fans=2)), ("CONFIDENT", dict(conf=6, fans=4)),
+           ("FIERY", dict(fans=8, conf=3, coach=-4))]
+IV_BAD = [("OWN IT", dict(coach=6, conf=-2)), ("SHRUG IT OFF", dict(conf=3)),
+          ("MAKE EXCUSES", dict(conf=5, coach=-6, fans=-3))]
+IV_TONES = dict(IV_GOOD + IV_BAD)
+IV_KINDS = ("title", "win", "record", "top3", "pr", "rival_won", "rival_lost", "bad")   # best story first
+VAL_NAMES = {"conf": "Confidence", "coach": "Coach", "fans": "Fans"}
+IV_Q = {
+    "title": ["You won the {meet}! When did you know this one was yours?",
+              "{meet} champion. What does this title mean to you?"],
+    "win": ["A win at the {meet}! What was going through your head over the last stretch?",
+            "Nobody could stay with you at the {meet}. What was the plan?"],
+    "record": ["That's a new {record}! Did you know it was on?",
+               "A {record} at the {meet}. When did you start thinking about it?"],
+    "top3": ["{place} at the {meet}. Happy with that one?", "A podium at the {meet}. What worked out there?"],
+    "pr": ["A personal best at the {meet}. Where did that come from?", "You've never run that fast. What changed?"],
+    "rival_won": ["You held off {rival} by {gap}. What was going through your head?",
+                  "{rival} pushed you all the way and you won by {gap}. How?"],
+    "rival_lost": ["{rival} got you by {gap}. What happened at the end?",
+                   "Just {gap} behind {rival} today. Is that one going to sting?"],
+    "bad": ["Tough day: {place} when the field had you around {exp}. What happened?",
+            "Not the race you wanted at the {meet}, {place}. What went wrong?"],
+}
+IV_AFTER = {"title": "winning the {meet}", "win": "a win at the {meet}", "record": "a {record} at the {meet}",
+            "top3": "finishing {place} at the {meet}", "pr": "a personal best at the {meet}",
+            "rival_won": "edging {rival} at the {meet}", "rival_lost": "a close loss to {rival} at the {meet}",
+            "bad": "finishing {place} at the {meet}"}
+IV_A = {
+    "HUMBLE": ["Credit to my teammates.", "Coach had me ready. I just ran the plan.",
+               "A lot of good runners out there today. I'll take it."],
+    "CONFIDENT": ["I knew I had it in me.", "I've put in the work. This is what it looks like.",
+                  "This is just the start."],
+    "FIERY": ["Tell {t} I'll be waiting at the next one.", "{t} isn't ready for what's coming.",
+              "See you next time, {t}. Bring more."],
+    "OWN IT": ["That's on me. I'll fix it in practice.", "I went out too fast and paid for it.",
+               "No excuses. I wasn't good enough today."],
+    "SHRUG IT OFF": ["One race. On to the next one.", "Bad days happen. I'm not worried.", "It's a long season."],
+    "MAKE EXCUSES": ["The course was a mess today.", "My legs were dead from the schedule.",
+                     "Somebody cut me off at the start."],
+}
+IV_A_LOST = {        # a close loss to a rival: the good-race answers, worded for a loss
+    "HUMBLE": ["Credit to them. They ran a great race.", "They earned it today. I'll learn from it."],
+    "CONFIDENT": ["That gap is nothing. It's closing.", "I had them. Next time I finish it."],
+}
+
+
+def iv_kind(st, champ):
+    """What an interview would ask about after this race, or None when it isn't a story."""
+    if champ:
+        if st["win"]:
+            return "title"
+        if st["record"]:
+            return "record"
+        if st["top3"]:
+            return "top3"
+        if st["pr"]:
+            return "pr"
+        return "bad" if st["bad"] else None
+    if st["win"] and st["first_win"]:
+        return "win"
+    if st["record"]:
+        return "record"
+    if st["rival"]:
+        return "rival_won" if st["rival"][2] else "rival_lost"
+    return "bad" if st["bad"] else None
+
+
+def iv_due(stories, champ, iv_prev):
+    """(story, kind) for the interview after a meet, or None. Regular meets never twice in a row."""
+    if not champ and iv_prev:
+        return None
+    hits = [(st, iv_kind(st, champ)) for st in stories]
+    hits = [h for h in hits if h[1]]
+    return min(hits, key=lambda h: IV_KINDS.index(h[1])) if hits else None
+
+
+def record_words(text):
+    """'SCHOOL RECORD! Ava ...' -> 'school record' (HS, NCAA and the like stay in capitals)."""
+    label = (text or "record").split("!")[0]
+    return " ".join(w if w in ("HS", "NCAA", "NXN", "NON", "XC") else w.lower() for w in label.split())
+
+
+def make_iv(st, kind, rng):
+    """The interview card for a story: question, three answers (tone, words) and who FIERY names."""
+    bad = kind == "bad"
+    meet = st["meet"] + (" " + ev_label(st["ev"]) if st.get("ev") else "")
+    rv = st.get("rival") or ["", 0.0, True]
+    gap = "a step" if rv[1] < 0.5 else "%.1f seconds" % rv[1]
+    words = dict(meet=meet, place=ordinal(st["place"]), exp=ordinal(st["exp"]), rival=rv[0], gap=gap,
+                 record=record_words(st.get("record")))
+    target = None if bad else st.get("target")
+    t = target[1] if target else "the field"
+    opts = []
+    for tone, _ in (IV_BAD if bad else IV_GOOD):
+        pool = IV_A_LOST.get(tone, IV_A[tone]) if kind == "rival_lost" else IV_A[tone]
+        opts.append([tone, rng.choice(pool).format(t=t)])
+    return dict(q=rng.choice(IV_Q[kind]).format(**words), bad=bad, after=IV_AFTER[kind].format(**words),
+                opts=opts, target=list(target) if target else None)
+
+
+def fix_iv(v):
+    """A pending interview from a save, or None when anything about it is off."""
+    if not isinstance(v, dict) or not isinstance(v.get("q"), str) or not isinstance(v.get("after"), str):
+        return None
+    bad = v.get("bad")
+    opts = v.get("opts")
+    if not isinstance(bad, bool) or not isinstance(opts, list) or len(opts) != 3:
+        return None
+    tones = [t for t, _ in (IV_BAD if bad else IV_GOOD)]
+    if any(not isinstance(o, (list, tuple)) or len(o) != 2 or o[0] != tones[k] or not isinstance(o[1], str)
+           for k, o in enumerate(opts)):
+        return None
+    t = v.get("target")
+    if t is not None and not (isinstance(t, (list, tuple)) and len(t) == 2 and _num(t[0]) and t[0] == int(t[0])
+                              and isinstance(t[1], str)):
+        return None
+    return dict(q=v["q"], bad=bad, after=v["after"], opts=[[o[0], o[1]] for o in opts],
+                target=[int(t[0]), t[1]] if t is not None else None)
+
+
+def effects_text(d):
+    return "  ".join("%s %+d" % (VAL_NAMES[k], v) for k, v in d.items())
+
+
+def quote_text(text, name, after):
+    """'"Credit to my teammates," says Ava Smith after winning the Oregon State Championship.'"""
+    t = text.strip()
+    if t.endswith("."):
+        return '"%s," says %s after %s.' % (t[:-1], name, after)
+    return '"%s" says %s after %s.' % (t, name, after)
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -6548,6 +6767,7 @@ class Game(Render):
         if c.get("rtype") not in RTYPE_NAMES:
             c["rtype"] = "Balanced"
         c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
+        fix_values(c)
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -6762,7 +6982,8 @@ class Game(Render):
         """Race-day speed multiplier: fatigue slows you; a taper (recovery week first) and altitude legs
         (first cross country races after a full altitude camp) speed you up."""
         alt = ALT_LEGS_BONUS if self.C.get("alt_legs", 0) > 0 and not self.is_track() else 0.0
-        return (1.0 - fatigue_penalty(self.C.get("fatigue", 0.0))) * (1.0 + self.taper_bonus(m)) * (1.0 + alt)
+        return (1.0 - fatigue_penalty(self.C.get("fatigue", 0.0))) * (1.0 + self.taper_bonus(m)) * (1.0 + alt) * \
+            conf_mult(self.C["conf"])
 
     def race_stats(self, m):
         c = self.C
@@ -6785,6 +7006,21 @@ class Game(Render):
         bx = x + (70 if label else 0)
         S.fill((50, 50, 60), (bx, y + 2, w, 6))
         S.fill(self.fatigue_col(f), (bx, y + 2, int(clamp(f, 0, 100) * w / 100), 6))
+
+    def draw_values(self, S, x, y):
+        """Confidence, coach trust and fans on one line, small bars under the first two numbers."""
+        c = self.C
+        a, b = "Confidence %d" % round(c["conf"]), "  Coach %d" % round(c["coach"])
+        fans = c["fans"]
+        fs = ("%.1fk" % (fans / 1000.0)) if fans >= 10000 else "%d" % fans
+        line = a + b + "  Fans " + fs
+        self.txt(S, line, (x, y), self.f8, (235, 235, 245))
+        w = self.f8.size
+        for v, right in ((c["conf"], w(a)[0]), (c["coach"], w(a + b)[0])):
+            col = (255, 90, 70) if v < 35 else (255, 210, 60) if v < 65 else (120, 230, 120)
+            bx = x + right - 24
+            S.fill((50, 50, 60), (bx, y + 9, 24, 2))
+            S.fill(col, (bx, y + 9, int(round(clamp(v, 0, 100) * 24 / 100)), 2))
 
     def fatigue_note(self):
         f = self.C.get("fatigue", 0.0)
@@ -6846,7 +7082,11 @@ class Game(Render):
             elif self.sel == 1 and has_save and self.load():
                 self.forced = self.C.get("phase") == "HSDONE"
                 self.portal_offers = None
-                self.goto(self.C.get("resume", "hub"))
+                res = self.C.get("resume", "hub")
+                if res == "hub" and self.C.get("iv"):      # closed on the interview card: it comes back once
+                    res = "interview"
+                self.goto(res)
+                self.iv_back = "hub"
             elif self.sel == 2:
                 self.open_mode_setup("quick")
             elif self.sel == 3:
@@ -7589,6 +7829,7 @@ class Game(Render):
                            alive={}, log=[], xc_perfs=[], track_pb={}, col_perfs=[], honors=[], offers={},
                            recruit_score=0, committed=None, college=None, flags={}, resume="hub",
                            col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, ghosts={}, **type_stats(rtype))
+        fix_values(self.career)
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -8453,6 +8694,8 @@ class Game(Render):
         col = COLLEGE[name]
         c["college"] = dict(col)
         c["committed"] = name
+        c["coach"] = VAL_START                     # a new coach to win over
+        c["fired"] = None
         self.world.move_player_to_college(name, 1)
         c["rating"] += 2.0
         self.start_college_year(0)
@@ -8513,25 +8756,26 @@ class Game(Render):
                     txt = "%s: PB %s  std %s" % (ev_label(ev), fmt_time(pb) if pb else "-",
                                                  fmt_time(self.track_std(ev)[1]))
                     on = chosen and c["alive"].get(ev)
-                self.txt(S, txt, (440, 98 + k * 13), self.f8, (255, 255, 255) if on else (140, 140, 140))
+                self.txt(S, txt, (440, 95 + k * 12), self.f8, (255, 255, 255) if on else (140, 140, 140))
         else:
             for k, (nm, val) in enumerate((("Endurance", c["endurance"]), ("Kick", c["kick"]),
                                           ("Hills", c["hills"]), ("Speed", c["speed"]))):
-                y = 100 + k * 13
+                y = 95 + k * 12
                 self.txt(S, nm, (440, y), self.f8)
                 S.fill((50, 50, 60), (510, y + 2, 100, 6))
                 S.fill((0, 200, 120), (510, y + 2, int(clamp(val, 0, 100)), 6))
-        self.draw_fatigue(S, 440, 150)
+        self.draw_fatigue(S, 440, 143)
         if c.get("injury", 0) > 0:
-            self.txt(S, "INJURED - out %d meet%s" % (c["injury"], "" if c["injury"] == 1 else "s"), (440, 161),
+            self.txt(S, "INJURED - out %d meet%s" % (c["injury"], "" if c["injury"] == 1 else "s"), (440, 153),
                      self.f8, (255, 90, 70))
         else:
-            self.txt(S, self.fatigue_note(), (440, 161), self.f8, self.fatigue_col(c.get("fatigue", 0)))
-        self.txt(S, "Teammates:", (440, 176), self.f8, (200, 200, 200))
+            self.txt(S, self.fatigue_note(), (440, 153), self.f8, self.fatigue_col(c.get("fatigue", 0)))
+        self.draw_values(S, 440, 164)
+        self.txt(S, "Teammates:", (440, 178), self.f8, (200, 200, 200))
         mates = self.teammates()
         for k, m in enumerate(mates[:3]):
             gl = GRADE_NAME.get(m["gr"], CLASS_NAME.get(m["gr"], "")) if c["phase"] == "HS" else CLASS_NAME.get(m["gr"], "")
-            self.txt(S, "%s %s %s" % (gl, m["n"][:16], fmt_time(t5k(m["r"], g))), (440, 187 + k * 11), self.f8)
+            self.txt(S, "%s %s %s" % (gl, m["n"][:16], fmt_time(t5k(m["r"], g))), (440, 188 + k * 11), self.f8)
         riv = c.get("rivals", {})
         if riv:
             self.txt(S, "Rivals (head-to-head):", (440, 222), self.f8, RIVAL_COL)
@@ -8610,6 +8854,7 @@ class Game(Render):
             self.meet_events = evs
             self.ev_i = 0
             self.meet_results = []
+        self.meet_stories = []
         self.meet_carry = 0.0
         self.prepare_preview()
         self.goto("preview")
@@ -8654,6 +8899,12 @@ class Game(Render):
             dist = m.get("dist", 5000)
             self.pv_course = Course(self.cdef_of(m), dist, self.pv_wx)
             self.pv_field = self.build_xc_field(m) if c["phase"] == "HS" else self.build_col_field(m)
+        self.pv_fired = None
+        f = c.get("fired")
+        for r in self.pv_field[0]:
+            if f and r.rid == f[0] and not r.player:
+                r.boost = 1.0 + FIRED_BOOST           # called out in your interview: they're fired up
+                self.pv_fired = r.name
         self.pv_stats = self.race_stats(m)
         self.pv_plan = player_plan(self.pv_course, self.pv_wx, self.pv_stats)
         g = c["gender"]
@@ -9059,11 +9310,16 @@ class Game(Render):
             bits.append("taper +%d%%" % round(tb * 100))
         if c.get("alt_legs", 0) > 0 and not self.is_track():
             bits.append("altitude +%d%%" % round(ALT_LEGS_BONUS * 100))
+        cf = conf_mult(c["conf"]) - 1.0
+        if abs(cf) >= 0.0005:
+            bits.append("confidence %+.1f%%" % (cf * 100))
+        if getattr(self, "pv_fired", None):
+            bits.append("%s fired up +%.1f%%" % (self.pv_fired, FIRED_BOOST * 100))
         e0 = self.pv_stats.get("energy0", 100.0)
         if e0 < 99.5:
             bits.append("legs %d%% (raced earlier today)" % round(e0))
-        self.txt(S, "Race day: " + "   ".join(bits), (UI_W // 2, 276), self.f10, self.fatigue_col(c.get("fatigue", 0)),
-                 center=True)
+        self.txt(S, self.fit("Race day: " + "   ".join(bits), self.f10, UI_W - 20), (UI_W // 2, 276), self.f10,
+                 self.fatigue_col(c.get("fatigue", 0)), center=True)
         if rule:
             self.txt(S, rule, (UI_W // 2, 296), self.f12, (255, 170, 90), center=True)
         here = []
@@ -9278,6 +9534,55 @@ class Game(Render):
                  (200, 200, 200), center=True)
 
     # ============================================================ RESULTS PROCESSING
+    def race_story(self, order, p, m, ev, pr, records):
+        """What happened to you in this race, for confidence, fans and the interview."""
+        c = self.C
+        place = order.index(p) + 1
+        exp = expected_place(order, p)
+        prefix = "%s|%d|" % (c["season"], self.cal_year())
+        first_win = place == 1 and not any(e.get("place") == 1 and str(e.get("sid", "")).startswith(prefix)
+                                           for e in c["log"][:-1])
+        record = next((x["text"] for x in records or [] if x.get("mine")), None)
+        riv = c.get("rivals", {})
+        near = sorted((abs(r.ftime - p.ftime), r) for r in order
+                      if r is not p and r.rv and r.rv in riv and r.ftime > 0 and p.ftime > 0)
+        rival = [near[0][1].name, near[0][0], order.index(near[0][1]) > place - 1] \
+            if near and near[0][0] < IV_CLOSE else None
+        named = [r for _, r in near if r.rid is not None] or [r for r in order if r is not p and r.rid is not None]
+        target = [named[0].rid, named[0].name] if named else None
+        return dict(meet=m["name"], ev=ev, champ=m["kind"] in CHAMP_KINDS, place=place, exp=exp, win=place == 1,
+                    first_win=first_win, top3=place <= 3, pr=bool(pr), record=record, rival=rival,
+                    bad=bad_race(place, exp), target=target)
+
+    def apply_story(self, st):
+        add_values(self.C, result_changes(st))
+
+    def set_interview(self, stories, champ):
+        """After a meet: the reporter's card when the meet was a story (regular meets: never twice running)."""
+        c = self.C
+        due = iv_due(stories, champ, c["iv_prev"])
+        if not champ:
+            c["iv_prev"] = due is not None
+        if due:
+            st, kind = due
+            rng = random.Random(stable_hash(st["meet"] + c["name"]) + self.cal_year() * 31 + c["idx"])
+            c["iv"] = make_iv(st, kind, rng)
+
+    def settle_fired(self, order, p):
+        """Your next race against the runner you called out: the results line, or "" if they weren't here."""
+        c = self.C
+        f = c.get("fired")
+        t = next((r for r in order if f and r.rid == f[0] and r is not p), None)
+        if t is None:
+            return ""
+        won = order.index(p) < order.index(t)
+        d = FIRED_WIN if won else FIRED_LOSE
+        add_values(c, d)
+        c["fired"] = None
+        if won:
+            return "You backed it up: beat %s (Confidence +%d, Fans +%d)" % (t.name, d["conf"], d["fans"])
+        return "%s answered your words (Confidence %d, Fans %d)" % (t.name, d["conf"], d["fans"])
+
     def keep_best(self, race):
         """Save your run as the ghost of your best here when it is faster (or the first); what changed, for the
         results line: dict(new, old, chased, better), or None when the run doesn't count (quick-sim)."""
@@ -9309,6 +9614,7 @@ class Game(Render):
         c = self.C
         race = self.race
         p = race.p
+        cm = conf_mult(c["conf"])      # fitness is judged as if confidence were 50: it moves places, not training
         place = order.index(p) + 1
         m = race.meet
         g = c["gender"]
@@ -9346,10 +9652,16 @@ class Game(Render):
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, dist=race.dist)
         self.res["best"] = self.keep_best(race)
+        b = self.res["best"]
+        self.res["story"] = self.race_story(order, p, m, None, bool(b and b["better"] and b["old"] is not None),
+                                            self.res["records"])
+        self.apply_story(self.res["story"])
+        self.res["fired"] = self.settle_fired(order, p)
+        self.set_interview([self.res["story"]], m["kind"] in CHAMP_KINDS)
         c["fresh"] = False
         c["alt_legs"] = max(0, c.get("alt_legs", 0) - 1)
         used = race.energy_used()
-        delta = p.perf - c["rating"]
+        delta = rating_from_t5k(((p.ftime * cm) / fac) / (race.dist / 5000.0) ** 1.06, g) - c["rating"]
         gain = race_gain(used, delta)
         c["rating"] += gain
         self.res["gain"] = (gain, used, delta, getattr(p, "player_sim", False))
@@ -9440,6 +9752,7 @@ class Game(Render):
         Y = self.cal_year() + 1
         lab = ev_label(ev)
         book = self.pb_book()
+        pr = p.ftime > 0 and ev in book and p.ftime < book[ev]
         if p.ftime > 0 and (ev not in book or p.ftime < book[ev]):
             book[ev] = p.ftime
             pbnote = "  NEW PR!"
@@ -9453,7 +9766,7 @@ class Game(Render):
                     tb[ev] = round(r.ftime, 2)
         used = self.race.energy_used()
         # judged on a heat-adjusted time, so a hot day doesn't count as a bad race (PRs stay raw)
-        delta = rating_from_ev_time(p.ftime * weather_speed(self.race.wx), g, ev) - \
+        delta = rating_from_ev_time(p.ftime * weather_speed(self.race.wx) * conf_mult(c["conf"]), g, ev) - \
             ev_rating(c["rating"], self.speed_aff(), ev)
         gain = track_gain(used, delta) * (COL_TRACK_GAIN if c["season"] in ("CIN", "COUT") else 1.0)
         c["rating"] += gain
@@ -9486,6 +9799,13 @@ class Game(Render):
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, ev)
         self.res["best"] = self.keep_best(self.race)
+        st = self.race_story(order, p, m, ev, pr, self.res["records"])
+        self.res["story"] = st
+        self.apply_story(st)
+        self.res["fired"] = self.settle_fired(order, p)
+        self.meet_stories = getattr(self, "meet_stories", []) + [st]
+        if self.ev_i + 1 >= len(self.meet_events):          # the meet's last event: at most one interview
+            self.set_interview(self.meet_stories, kind in CHAMP_KINDS)
         self.after_race("results", order, self.C.get("rivals", {}))
 
     def college_track_result(self, kind, ev, place, t, Y, note):
@@ -9518,6 +9838,86 @@ class Game(Render):
             c["ncaa_q"].append(ev)
             note += "  -> top 3: into the Regional!"
         return note
+
+    # ============================================================ POST-RACE INTERVIEW
+    def st_interview(self, dt, events):
+        keys = self.keys_down(events)
+        c = self.C
+        iv = c.get("iv")
+        if not iv:
+            self.close_interview()
+            return
+        self.sel = min(self.sel, 2)
+        go = self.menu_nav(keys, 3)
+        self.draw_interview(self.ui, iv)
+        self.present(self.ui)
+        if pygame.K_ESCAPE in keys:
+            self.close_interview()             # "No comment": nothing changes
+        elif go:
+            self.answer_interview(self.sel)
+
+    def answer_interview(self, i):
+        c = self.C
+        iv = c["iv"]
+        tone, text = iv["opts"][i]
+        add_values(c, IV_TONES[tone])
+        if tone == "FIERY" and iv["target"]:
+            c["fired"] = list(iv["target"])
+        c["quote_n"] += 1
+        c["quotes"] = (c["quotes"] + [[c["quote_n"], quote_text(text, c["name"], iv["after"])]])[-QUOTES_MAX:]
+        self.close_interview()
+
+    def close_interview(self):
+        self.C["iv"] = None
+        self.save()
+        if getattr(self, "iv_back", "results") == "hub":
+            self.goto("hub")
+        else:
+            self.leave_results()
+
+    def draw_mic(self, S, x, y):
+        """A reporter's microphone, head at (x, y)."""
+        S.fill((40, 40, 46), (x - 2, y + 6, 5, 18))
+        S.fill((90, 90, 100), (x - 3, y + 6, 7, 3))
+        pygame.draw.circle(S, (150, 150, 160), (x, y), 7)
+        pygame.draw.circle(S, (205, 205, 215), (x - 2, y - 2), 3)
+        for k in (-3, 0, 3):
+            S.fill((95, 95, 105), (x - 5, y + k, 11, 1))
+
+    def wrap(self, text, font, w):
+        lines, cur = [], ""
+        for word in text.split():
+            nxt = (cur + " " + word).strip()
+            if cur and font.size(nxt)[0] > w:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = nxt
+        return lines + ([cur] if cur else [])
+
+    def draw_interview(self, S, iv):
+        self.bg_ui(S, (22, 18, 40), (14, 26, 40))
+        self.title_bar(S, "POST-RACE INTERVIEW")
+        self.draw_mic(S, 30, 50)
+        self.txt(S, self.fit(self.C["name"] + "  -  " + iv["after"], self.f10, UI_W - 70), (46, 40), self.f10,
+                 (180, 220, 255))
+        for k, line in enumerate(self.wrap('"%s"' % iv["q"], self.f12, UI_W - 80)[:2]):
+            self.txt(S, line, (46, 58 + k * 15), self.f12, (255, 236, 200))
+        for i, (tone, text) in enumerate(iv["opts"]):
+            y = 98 + i * 74
+            on = i == self.sel
+            self.panel(S, (20, y, UI_W - 40, 70), (40, 50, 80) if on else (22, 26, 44),
+                       (255, 220, 0) if on else (90, 90, 120))
+            self.txt(S, tone, (32, y + 5), self.f12, (255, 220, 0) if on else (240, 240, 240))
+            self.txt(S, self.fit('"%s"' % text, self.f10, UI_W - 180), (150, y + 7), self.f10, (235, 235, 235))
+            self.txt(S, effects_text(IV_TONES[tone]), (32, y + 26), self.f10, (170, 240, 170))
+            if tone == "FIERY" and iv["target"]:
+                self.txt(S, "%s fired up: +%.1f%% in your next race together" % (iv["target"][1], FIRED_BOOST * 100),
+                         (32, y + 42), self.f8, (255, 170, 90))
+                self.txt(S, "Beat them: %s   Lose: %s" % (effects_text(FIRED_WIN).replace("  ", ", "),
+                                                         effects_text(FIRED_LOSE).replace("  ", ", ")),
+                         (32, y + 54), self.f8, (255, 170, 90))
+        self.txt(S, "UP/DOWN choose   ENTER answer   ESC no comment", (UI_W // 2, UI_H - 20), self.f12, center=True)
 
     # ============================================================ RESULTS SCREEN
     def st_results(self, dt, events):
@@ -9573,10 +9973,13 @@ class Game(Render):
         note = r.get("note", "")
         self.txt(S, note[:70], (UI_W // 2, 298), self.f12, (120, 255, 140) if "!" in note else (255, 160, 90),
                  center=True)
-        if r.get("rivals"):
-            bits = [("Beat %s (now %s)" if won else "%s beat you (now %s)") % (n, self.rival_record(k))
-                    for k, n, won in r["rivals"]]
-            self.txt(S, "   ".join(bits)[:110], (UI_W // 2, 313), self.f8, RIVAL_COL, center=True)
+        bits = [("Beat %s (now %s)" if won else "%s beat you (now %s)") % (n, self.rival_record(k))
+                for k, n, won in r.get("rivals") or []]
+        if r.get("fired"):
+            bits.append(r["fired"])
+        if bits:
+            self.txt(S, self.fit("   ".join(bits), self.f8, UI_W - 16), (UI_W // 2, 313), self.f8, RIVAL_COL,
+                     center=True)
         if r.get("gain"):
             gain, used, delta, sim = r["gain"]
             how = "%s %.1f %s your level" % ("ran", abs(delta), "above" if delta >= 0 else "below")
@@ -9608,6 +10011,13 @@ class Game(Render):
                      (235, 235, 235), center=True)
 
     def after_results(self):
+        if self.C.get("iv"):
+            self.goto("interview")
+            self.iv_back = "results"
+            return
+        self.leave_results()
+
+    def leave_results(self):
         c = self.C
         r = self.res
         if r["track"]:
@@ -9770,37 +10180,41 @@ class Game(Render):
         self.draw_fatigue(S, 150, 58, 120)
         self.txt(S, self.fatigue_note(), (348, 62), self.f8, self.fatigue_col(F))
         ready = training_readiness(F)
+        cm = coach_mult(c["coach"])
         for i, (name, desc, eff) in enumerate(opts):
             y = 76 + i * 58
             on = i == self.sel
             self.panel(S, (90, y, 460, 52), (40, 50, 80) if on else (22, 26, 44),
                        (255, 220, 0) if on else (90, 90, 120))
             self.txt(S, name, (104, y + 4), self.f16, (255, 220, 0) if on else (240, 240, 240))
-            gains = ["+%.1f %s" % (stat_gain(eff[k], c[k]), k) for k in STAT_KEYS if k in eff]
+            gains = ["+%.1f %s" % (stat_gain(eff[k], c[k]) * cm, k) for k in STAT_KEYS if k in eff]
             if eff.get("fresh"):
                 gains.append(("taper: +2%% at %s" % nm["name"][:26]) if champ else "fresh legs: +1% next race")
             self.txt(S, "%s   %s" % (desc, ", ".join(gains)), (104, y + 23), self.f8, (180, 220, 255))
             f2 = clamp(F + eff["fat"] - WEEKLY_RECOVERY, 0.0, 100.0)
             risk = injury_risk(f2, c) if eff["fat"] > 0 and not off else 0.0
-            line = "Fitness +%.2f     Fatigue %d -> %d" % (eff["rating"] * ready, F, f2)
+            line = "Fitness +%.2f     Fatigue %d -> %d" % (eff["rating"] * ready * cm, F, f2)
             if eff["fat"] > 0:
                 line += "     Injury risk %d%%" % round(risk * 100)
             self.txt(S, line, (104, y + 36), self.f8, (255, 120, 100) if risk >= 0.15 else
                      (255, 210, 90) if risk > 0 else (170, 240, 170))
+        self.txt(S, "Coach trust %d: training gains x%.2f" % (round(c["coach"]), cm), (UI_W // 2, 304), self.f8,
+                 (255, 230, 150), center=True)
         tip = "Tired legs absorb less training and race slower. A recovery week before a championship is a taper."
-        self.txt(S, tip, (UI_W // 2, 316), self.f8, (200, 200, 210), center=True)
+        self.txt(S, tip, (UI_W // 2, 318), self.f8, (200, 200, 210), center=True)
         self.txt(S, "UP/DOWN choose   ENTER train", (UI_W // 2, UI_H - 20), self.f12, center=True)
         self.present(S)
         if self.menu_nav(keys, len(opts)):
             eff = opts[self.sel][2]
             mult = COL_TRACK_GAIN if c["season"] in ("CIN", "COUT") else 1.0
-            c["rating"] += (eff["rating"] * ready + random.uniform(-0.05, 0.08)) * mult
+            c["rating"] += (eff["rating"] * ready + random.uniform(-0.05, 0.08)) * mult * cm
             for k in STAT_KEYS:
                 if k in eff:
-                    c[k] = min(100.0, round(c[k] + stat_gain(eff[k], c[k]), 1))
+                    c[k] = min(100.0, round(c[k] + stat_gain(eff[k], c[k]) * cm, 1))
             f2 = clamp(F + eff["fat"] - WEEKLY_RECOVERY, 0.0, 100.0)
             c["fatigue"] = round(f2, 1)
             c["fresh"] = bool(eff.get("fresh"))
+            week_tick(c)
             if eff["fat"] > 0 and not off and random.random() < injury_risk(f2, c):
                 out = random.choice([1, 2, 2, 3])
                 c["injury"] = out
@@ -9968,6 +10382,8 @@ class Game(Render):
             return
         self.nw_rec_from = c.get("rec_seen", 0)          # record news newer than this is a top story
         c["rec_seen"] = len(self.world.d.get("rec_news", []))
+        self.nw_quote_from = c["quote_seen"]              # and so is a quote newer than this
+        c["quote_seen"] = c["quote_n"]
         self.nw_back = back
         self.nw_i = len(hist) - 1          # open on the newest week
         self.nw_tab = getattr(self, "nw_tab", 0)
@@ -10106,8 +10522,10 @@ class Game(Render):
         if latest:
             rh = self.rec_headlines()
             fresh = len(recnews) > getattr(self, "nw_rec_from", len(recnews))
-            heads = ([rh[0]] if fresh else []) + heads
-            tick_heads = rh + [h for h in heads if not (fresh and h == rh[0])]
+            qs = [q[1] for q in reversed(c["quotes"])][:3]
+            qfresh = bool(qs) and c["quotes"][-1][0] > getattr(self, "nw_quote_from", c["quote_n"])
+            heads = ([rh[0]] if fresh else []) + ([qs[0]] if qfresh else []) + heads
+            tick_heads = rh + qs + [h for h in heads if h not in rh and h not in qs]
         else:
             tick_heads = heads
         S.fill((200, 16, 30), (8, 67, 66, 13))
@@ -10485,6 +10903,7 @@ class Game(Render):
             o = lst[self.sel]
             c["college"] = dict(COLLEGE[o["name"]])
             c["honors"].append("Transferred to %s %d" % (o["name"], self.cal_year()))
+            c["coach"] = VAL_START
             self.world.move_player_to_college(o["name"], c["col_year"] + 2)
             self.portal_offers = None
             self.confetti = []

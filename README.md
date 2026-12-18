@@ -50,6 +50,16 @@ The game remembers your real run on every course and distance (cross country, an
 
 When you finish within two tenths of a second of the runner just ahead or behind you, for a top-10 place or against one of your rivals, the race goes to the camera. The finish-line picture rolls in, a judge's line slides to each runner's chest, and the result is stamped in thousandths: `4. YOU 15:42.318   5. J. MARTINEZ 15:42.391   by 0.073`. It happens in Quick Race and the Daily Challenge too, and in Two Players whenever the two of you finish that close. Press ENTER to skip it.
 
+## Confidence, coach trust, fans and interviews
+
+Your career now tracks three numbers, shown on the hub: `Confidence 62  Coach 55  Fans 31`.
+
+- **Confidence** (0–100) changes your race-day speed by up to ±0.3%. Wins and personal bests raise it, a bad race lowers it, and each week it drifts back toward 50.
+- **Coach trust** (0–100) makes training blocks worth from ×0.9 to ×1.1. It starts over at 50 when you sign with a college or transfer.
+- **Fans** come from wins, podiums at championships, titles and records, and fade a little each week.
+
+After a big race (a win, a podium or a record at a championship, your first win of the season, a close finish with a rival, or a bad day), a reporter asks you a question. You choose a HUMBLE, CONFIDENT or FIERY answer after a good race, or OWN IT, SHRUG IT OFF or MAKE EXCUSES after a bad one, and each card shows what it changes before you pick. A FIERY answer fires up the runner you named, so they get +0.5% the next time you race them, and beating them there pays off. ESC means "No comment" and changes nothing. Your answer shows up as a quote in ESPN NEWS.
+
 ## Controls
 
 | Key | What it does |
