@@ -2422,6 +2422,7 @@ def load_extras():
             d[k] = {}
     d["ghosts"] = fix_mode_ghosts(d.get("ghosts"))
     d["badges"] = fix_badges(d.get("badges"))
+    d["hof"] = fix_hof(d.get("hof"))
     return d
 
 
@@ -2437,11 +2438,13 @@ def fix_mode_ghosts(g):
 
 
 def save_extras(d):
+    """True when the extras save was written."""
     try:
         with open(EXTRAS_PATH, "w") as f:
             json.dump(d, f)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def today_str():
@@ -7327,6 +7330,146 @@ def neg_split(trace, dist, ftime):
     return False
 
 
+
+# =====================================================================
+#            HALL OF FAME: every finished career's plaque, kept in the extras save
+# =====================================================================
+HOF_MAX = 50            # plaques kept (the lowest scores drop off)
+HOF_PTS = 60            # fitness points on a plaque
+LEGACY_PARTS = ("titles", "honors", "records", "fitness", "badges", "fans")
+# a short high school career is about 100, a great one about 1,500; a title beats any single honor
+LEGACY_W = dict(big=120, title=50, aa=30, honor=8, fit0=80.0, fitk=6, badge=8, fan=0.5, fan_cap=400)
+LEGACY_REC = {"school": 8, "meet": 15, "state": 30, "conf": 30, "nat": 45, "coll": 45}
+BIG_TITLES = {"state", "t_state", "nxn", "t_non", "ncaa", "ci_ncaa", "co_ncaa"}
+HOF_PRIM, HOF_SEC = (110, 110, 130), (235, 235, 235)
+NO_BADGE_PARTS = ("hof", "legacy")      # earned by the induction itself: not part of the score
+PART_NAMES = dict(titles="Titles", honors="Honors", records="Records held", fitness="Best fitness",
+                  badges="Achievements", fans="Peak fans")
+PLAQUE_W, PLAQUE_H = 196, 262
+
+
+def commas(n):
+    return "{:,}".format(int(n))
+
+
+def career_over(c):
+    return isinstance(c, dict) and c.get("phase") in ("DONE", "OVER")
+
+
+def _honors(c):
+    return [h for h in (c.get("honors") if isinstance(c.get("honors"), list) else []) if isinstance(h, str)]
+
+
+def _best_fit(c, races):
+    fits = [e["fit"] for e in races if _num(e.get("fit"))]
+    if _num(c.get("rating")):
+        fits.append(c["rating"])
+    return max(fits) if fits else 0.0
+
+
+def legacy_parts(c, held, nbadges):
+    """The legacy score's six parts for a career: titles, honors, the records held, best fitness, badges, fans."""
+    c = c if isinstance(c, dict) else {}
+    W = LEGACY_W
+    races = chart_races(c.get("log"))
+    big = sum(1 for e in races if is_title(e) and e.get("kind") in BIG_TITLES)
+    loc = sum(1 for e in races if is_title(e)) - big
+    hon = [h for h in _honors(c) if "Champion" not in h and not h.startswith("Transferred")]
+    aa = sum(1 for h in hon if "All-American" in h)
+    fans = c["peak_fans"] if _num(c.get("peak_fans")) else 0.0
+    return dict(titles=big * W["big"] + loc * W["title"],
+                honors=aa * W["aa"] + (len(hon) - aa) * W["honor"],
+                records=sum(LEGACY_REC.get(h, 0) for h in (held if isinstance(held, (list, tuple)) else [])
+                            if isinstance(h, str)),
+                fitness=int(round(max(0.0, _best_fit(c, races) - W["fit0"]) * W["fitk"])),
+                badges=_int(nbadges) * W["badge"],
+                fans=int(round(clamp(fans, 0, W["fan_cap"]) * W["fan"])))
+
+
+def thin(xs, n=HOF_PTS):
+    """At most n of xs, spread evenly from the first to the last."""
+    if len(xs) <= n:
+        return list(xs)
+    return [xs[int(round(k * (len(xs) - 1) / (n - 1.0)))] for k in range(n)]
+
+
+def make_plaque(c, held, nbadges, prim, sec):
+    """A finished career's plaque for the Hall of Fame."""
+    races = chart_races(c.get("log"))
+    parts = legacy_parts(c, held, nbadges)
+    years = [_year(e) for e in races if _year(e)] or [0]
+    fives = [e["time"] for e in races if _is_5k(e)]
+    hon = _honors(c)
+    order = [h for h in hon if "Champion" in h] + [h for h in hon if "All-American" in h and "Champion" not in h] + \
+        [h for h in hon if "Champion" not in h and "All-American" not in h and not h.startswith("Transferred")]
+    col = c.get("college") if isinstance(c.get("college"), dict) else {}
+    g = c.get("gender") if c.get("gender") in ("M", "F") else "M"
+    return fix_plaque(dict(
+        cid=c.get("cid"), name=c.get("name"), g=g, look=c.get("look"), prim=list(prim), sec=list(sec),
+        school=c.get("school"), state=c.get("state"), college=col.get("name", ""),
+        y0=min(years), y1=max(years) + 1 if max(years) else 0, best5k=min(fives) if fives else None,
+        titles=sum(1 for e in races if is_title(e)), aa=sum(1 for h in hon if "All-American" in h),
+        honors=len([h for h in hon if not h.startswith("Transferred")]),
+        recs=len([h for h in held if isinstance(h, str)]) if isinstance(held, (list, tuple)) else 0,
+        badges=_int(nbadges), fans=int(round(c["peak_fans"])) if _num(c.get("peak_fans")) else 0,
+        earned=_int(c.get("earned")), fit=round(_best_fit(c, races), 1), parts=parts, score=sum(parts.values()),
+        series=thin([round(e["fit"], 1) for e in races if _num(e.get("fit"))]), hon=order[:6], d=today_str()))
+
+
+def _rgb(v, default):
+    ok = isinstance(v, (list, tuple)) and len(v) == 3 and all(type(x) is int and 0 <= x <= 255 for x in v)
+    return list(v) if ok else list(default)
+
+
+def _s(v, n):
+    return v[:n] if isinstance(v, str) else ""
+
+
+def fix_plaque(p):
+    """A plaque from the extras save, repaired field by field; None if it has no id, name or score."""
+    if not isinstance(p, dict):
+        return None
+    cid, name, score = p.get("cid"), p.get("name"), p.get("score")
+    if not (isinstance(cid, str) and 1 <= len(cid) <= 16 and cid.isalnum() and cid.isascii()):
+        return None
+    if not (isinstance(name, str) and name.strip()) or not (_num(score) and score >= 0):
+        return None
+    g = p.get("g") if p.get("g") in ("M", "F") else "M"
+    y = [int(v) if _num(v) and 1900 <= v <= 3000 else 0 for v in (p.get("y0"), p.get("y1"))]
+    parts = p.get("parts") if isinstance(p.get("parts"), dict) else {}
+    series = p.get("series") if isinstance(p.get("series"), list) else []
+    hon = p.get("hon") if isinstance(p.get("hon"), list) else []
+    out = dict(cid=cid, name=name[:30], g=g, look=fix_look(p.get("look"), name[:30], g == "F"),
+               prim=_rgb(p.get("prim"), HOF_PRIM), sec=_rgb(p.get("sec"), HOF_SEC),
+               school=_s(p.get("school"), 40), state=_s(p.get("state"), 4), college=_s(p.get("college"), 40),
+               y0=y[0], y1=y[1], best5k=float(p["best5k"]) if _num(p.get("best5k")) and p["best5k"] > 0 else None,
+               fit=float(p["fit"]) if _num(p.get("fit")) else 0.0,
+               parts={k: _int(parts.get(k)) for k in LEGACY_PARTS}, score=int(round(score)),
+               series=thin([v for v in series if _num(v)]), hon=[h[:40] for h in hon if isinstance(h, str)][:6],
+               d=_s(p.get("d"), 10))
+    for k in ("titles", "aa", "honors", "recs", "badges", "fans", "earned"):
+        out[k] = _int(p.get(k))
+    return out
+
+
+def fix_hof(v):
+    """The Hall of Fame from the extras save: good plaques, one per career (its best), best first, HOF_MAX kept."""
+    best = {}
+    for p in (v if isinstance(v, list) else []):
+        q = fix_plaque(p)
+        if q and (q["cid"] not in best or q["score"] > best[q["cid"]]["score"]):
+            best[q["cid"]] = q
+    return sorted(best.values(), key=lambda q: (-q["score"], q["d"]))[:HOF_MAX]
+
+
+def hof_add(hof, p):
+    """(the Hall of Fame with p in it, p's place from 1); the place is None when p is too low to be kept."""
+    out = [q for q in hof if q["cid"] != p["cid"]] + [p]
+    out.sort(key=lambda q: -q["score"])
+    out = out[:HOF_MAX]
+    rank = next((k + 1 for k, q in enumerate(out) if q is p), None)
+    return out, rank
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -7397,6 +7540,7 @@ class Game(Render):
         self.res = None
         self.toasts, self.toast_t = [], None    # badges waiting for their banner; when the shown one started
         self.earned_now = set()    # badges awarded this session, even if the extras file couldn't be written
+        self.ind = None            # (plaque, place or None, plaques kept) for the induction screen
         self.dcache, self.dday, self.dlast = {}, None, (None, False)
         self.vignette = self.make_vignette()
         load_color_csv()
@@ -7433,12 +7577,15 @@ class Game(Render):
 
     def save(self):
         if self.career and self.world:
-            try:
-                with open(SAVE_PATH, "w") as f:
-                    json.dump({"career": self.career, "world": self.world.d}, f)
-            except OSError:
-                pass
+            self.write_save()
             self.career_badges()
+
+    def write_save(self):
+        try:
+            with open(SAVE_PATH, "w") as f:
+                json.dump({"career": self.career, "world": self.world.d}, f)
+        except OSError:
+            pass
 
     def load(self):
         try:
@@ -7448,6 +7595,8 @@ class Game(Render):
             self.world = World(d["world"])
             self.migrate()
             self.career_badges(quiet=True)      # what an older career already proves, without a banner each
+            if career_over(self.C) and self.induct(quiet=True):
+                self.write_save()               # its id and "inducted", so it goes in once
             return True
         except (OSError, ValueError, KeyError):
             return False
@@ -7474,6 +7623,7 @@ class Game(Render):
         fix_shoes(c)
         fix_log_fit(c)
         fix_cid(c)
+        c["hof"] = c.get("hof") is True
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -7953,9 +8103,15 @@ class Game(Render):
         c = self.C
         if not c or not self.world:
             return []
-        cur = None if c.get("season_over") or c.get("phase") == "DONE" else "%s|%d" % (c.get("season"), self.cal_year())
         held = [r.get("lvl") for r in self.records_held()]
-        return self.career_earn(career_proven(c, held, cur), quiet)
+        return self.career_earn(career_proven(c, held, self.cur_season()), quiet)
+
+    def cur_season(self):
+        """The season still being run ("XC|2027"), or None once it (or the career) is over."""
+        c = self.C
+        if c.get("season_over") or c.get("phase") == "DONE":
+            return None
+        return "%s|%d" % (c.get("season"), self.cal_year())
 
     def mode_who(self):
         if self.mode == "quick":
@@ -8001,6 +8157,229 @@ class Game(Render):
             if str((self.res or {}).get("fired", "")).startswith("You backed it up"):
                 out.add("fired")
         return out
+
+    # ============================================================ HALL OF FAME: induction
+    def career_nbadges(self, held):
+        """How many badges this career earned: what it proves, plus the ones earned first by it."""
+        c = self.C
+        got = career_proven(c, held, None if career_over(c) else self.cur_season())
+        got |= {i for i, b in load_extras()["badges"].items() if b["cid"] and b["cid"] == c.get("cid")}
+        return len(got - set(NO_BADGE_PARTS))
+
+    def plaque_now(self):
+        held = [r.get("lvl") for r in self.records_held()]
+        prim, sec = self.title_colors()
+        return make_plaque(self.C, held, self.career_nbadges(held), prim, sec)
+
+    def legacy_now(self):
+        held = [r.get("lvl") for r in self.records_held()]
+        return sum(legacy_parts(self.C, held, self.career_nbadges(held)).values())
+
+    def induct(self, quiet=False):
+        """A finished career goes into the Hall of Fame once; returns its new plaque (None if it was in already).
+        Sets self.ind for the induction screen."""
+        c = self.C
+        ex = load_extras()
+        hof = ex["hof"]
+        mine = next((k for k, q in enumerate(hof) if q["cid"] == c.get("cid")), None)
+        if c.get("hof") is True or mine is not None:
+            c["hof"] = True
+            self.ind = (hof[mine], mine + 1, len(hof)) if mine is not None else (self.plaque_now(), None, len(hof))
+            return None
+        p = self.plaque_now()
+        best = max((q["score"] for q in hof), default=None)
+        ex["hof"], rank = hof_add(hof, p)
+        if save_extras(ex) is False:            # only a save that says it failed (the browser's returns None)
+            rank = None
+        c["hof"] = True
+        self.ind = (p, rank, len(ex["hof"]))
+        self.career_earn(["hof"] + (["legacy"] if best is not None and p["score"] > best else []), quiet)
+        return p
+
+    def end_career(self, phase):
+        """The career is over: OVER (high school, no college) shows CAREER OVER first; DONE goes to the induction."""
+        c = self.C
+        c["phase"] = phase
+        c["resume"] = "gameover" if phase == "OVER" else "induct"
+        self.induct()
+        self.save()
+        self.goto(c["resume"])
+
+    def st_induct(self, dt, events):
+        keys = self.keys_down(events)
+        c = self.C
+        if self.ind is None or self.ind[0]["cid"] != c.get("cid"):
+            self.induct(quiet=True)
+        p, rank, n = self.ind
+        S = self.ui
+        self.bg_ui(S, (34, 24, 12), (12, 12, 30))
+        self.title_bar(S, "HALL OF FAME INDUCTION", self.f16)
+        self.draw_plaque(S, 24, 40, p, rank, rank == 1)
+        x0, gold = 240, (255, 215, 0)
+        self.txt(S, self.fit("%s enters the Hall of Fame" % p["name"], self.f16, UI_W - x0 - 14), (x0, 44), self.f16,
+                 (255, 240, 190))
+        self.txt(S, "LEGACY %s" % commas(p["score"]), (x0, 66), self.f36, gold)
+        for k, part in enumerate(LEGACY_PARTS):
+            yy = 116 + k * 18
+            self.txt(S, PART_NAMES[part], (x0, yy), self.f12, (200, 205, 225))
+            self.txt(S, commas(p["parts"][part]), (UI_W - 24, yy), self.f12, (245, 245, 250), right=True)
+        S.fill((150, 120, 60), (x0, 226, UI_W - x0 - 24, 1))
+        if rank:
+            line = "Legacy %s - #%d of %d career%s" % (commas(p["score"]), rank, n, "" if n == 1 else "s")
+        elif n >= HOF_MAX:
+            line = "Legacy %s - below the top %d" % (commas(p["score"]), HOF_MAX)
+        else:
+            line = "Legacy %s - this plaque could not be saved" % commas(p["score"])
+        self.txt(S, self.fit(line, self.f12, UI_W - x0 - 14), (x0, 234), self.f12, gold if rank else (255, 160, 90))
+        if rank == 1 and n > 1:
+            self.txt(S, "Your best career yet!", (x0, 256), self.f12, (120, 255, 140))
+        self.txt(S, "ENTER - career summary", (UI_W // 2, UI_H - 18), self.f12, center=True)
+        self.present(S)
+        if pygame.K_RETURN in keys:
+            c["resume"] = "summary"
+            self.save()
+            self.goto("summary")
+
+    # ============================================================ HALL OF FAME: the screens
+    def open_hof(self, back):
+        self.hf_back, self.hf_sel = back, 0
+        self.hof_list = load_extras()["hof"]
+        self.goto("hof")
+
+    def hof_move(self, keys):
+        n = len(self.hof_list)
+        if pygame.K_LEFT in keys:
+            self.hf_sel = max(0, self.hf_sel - 1)
+        if pygame.K_RIGHT in keys:
+            self.hf_sel = min(max(0, n - 1), self.hf_sel + 1)
+
+    def st_hof(self, dt, events):
+        keys = self.keys_down(events)
+        hof = self.hof_list
+        n = len(hof)
+        self.hof_move(keys)
+        S = self.ui
+        self.bg_ui(S, (30, 22, 14), (14, 14, 30))
+        self.title_bar(S, "HALL OF FAME")
+        self.txt(S, "%d career%s" % (n, "" if n == 1 else "s"), (UI_W - 14, 9), self.f12, (255, 230, 120), right=True)
+        if not n:
+            self.panel(S, (100, 130, 440, 80))
+            self.txt(S, "No careers in the Hall of Fame yet.", (UI_W // 2, 148), self.f16, center=True)
+            self.txt(S, "Finish a career and it gets a plaque here.", (UI_W // 2, 176), self.f12,
+                     (200, 205, 225), center=True)
+        else:
+            first = int(clamp(self.hf_sel - 1, 0, max(0, n - 3)))
+            for k in range(min(3, n - first)):
+                i = first + k
+                self.draw_plaque(S, 14 + k * 206, 46, hof[i], i + 1, i == 0, i == self.hf_sel)
+            if first > 0:
+                self.txt(S, "<", (6, 168), self.f16, (255, 220, 0))
+            if first + 3 < n:
+                self.txt(S, ">", (UI_W - 6, 168), self.f16, (255, 220, 0), right=True)
+        self.txt(S, "LEFT/RIGHT choose   ENTER open   ESC back" if n else "ESC back", (UI_W // 2, UI_H - 18),
+                 self.f10, (200, 200, 200), center=True)
+        self.present(S)
+        if pygame.K_ESCAPE in keys:
+            self.goto(self.hf_back)
+        elif pygame.K_RETURN in keys and n:
+            self.goto("plaque")
+
+    def st_plaque(self, dt, events):
+        keys = self.keys_down(events)
+        self.hof_move(keys)
+        hof, i = self.hof_list, self.hf_sel
+        p = hof[i]
+        S = self.ui
+        self.bg_ui(S, (30, 22, 14), (14, 14, 30))
+        self.title_bar(S, "HALL OF FAME - #%d of %d" % (i + 1, len(hof)), self.f16)
+        self.draw_plaque(S, 14, 40, p, i + 1, i == 0)
+        box = pygame.Rect(262, 52, 362, 146)
+        self.txt(S, "5K FITNESS, FIRST RACE TO LAST", (box.x, 38), self.f8, (180, 190, 215))
+        self.panel(S, box, (12, 16, 30), (90, 100, 140))
+        ts = [t5k(f, p["g"]) for f in p["series"]]
+        if ts:
+            y = self.ch_time_axis(S, box, ts)
+            x, _ = self.ch_x(len(ts), box)
+            line = [(x(k), y(t)) for k, t in enumerate(ts)]
+            if len(line) > 1:
+                pygame.draw.lines(S, (120, 220, 255), False, line, 2)
+            else:
+                pygame.draw.circle(S, (120, 220, 255), (int(line[0][0]), int(line[0][1])), 3)
+            self.txt(S, "first %s   best %s   last %s" % (fmt_time(ts[0]), fmt_time(min(ts)), fmt_time(ts[-1])),
+                     (box.centerx, box.bottom + 3), self.f10, (230, 230, 240), center=True)
+        else:
+            self.txt(S, "No fitness history", (box.centerx, box.centery - 10), self.f16, (200, 200, 210), center=True)
+            self.txt(S, "(saved before races kept it)", (box.centerx, box.centery + 10), self.f10, (170, 175, 195),
+                     center=True)
+        self.txt(S, "LEGACY %s" % commas(p["score"]), (box.x, 218), self.f12, (255, 215, 0))
+        for k, part in enumerate(LEGACY_PARTS):
+            cx, yy = box.x + (k // 3) * 186, 236 + (k % 3) * 14
+            self.txt(S, PART_NAMES[part], (cx, yy), self.f10, (190, 195, 215))
+            self.txt(S, commas(p["parts"][part]), (cx + 172, yy), self.f10, (245, 245, 250), right=True)
+        self.txt(S, "HONORS" if p["hon"] else "No honors", (box.x, 282), self.f8, (180, 190, 215))
+        for k, h in enumerate(p["hon"]):
+            self.txt(S, self.fit(h, self.f8, 180), (box.x + (k // 3) * 186, 294 + (k % 3) * 11), self.f8,
+                     (235, 235, 245))
+        self.txt(S, "LEFT/RIGHT other plaques   ESC back", (UI_W // 2, UI_H - 16), self.f10, (200, 200, 200),
+                 center=True)
+        self.present(S)
+        if pygame.K_ESCAPE in keys:
+            self.goto("hof")
+
+    def draw_crown(self, S, cx, cy):
+        col = (255, 205, 40)
+        pts = [(cx - 10, cy + 6), (cx - 10, cy - 4), (cx - 5, cy + 1), (cx, cy - 7), (cx + 5, cy + 1),
+               (cx + 10, cy - 4), (cx + 10, cy + 6)]
+        pygame.draw.polygon(S, col, pts)
+        pygame.draw.polygon(S, shade(col, 0.55), pts, 1)
+        for px, py in ((cx - 10, cy - 5), (cx, cy - 8), (cx + 10, cy - 5)):
+            pygame.draw.circle(S, (255, 240, 160), (px, py), 2)
+
+    def plaque_runner(self, p):
+        look, prim, sec = p["look"], tuple(p["prim"]), tuple(p["sec"])
+        key = ("plaque", look["skin"], look["hair"], look["shoe"], look["style"], p["g"], prim, sec)
+
+        def make():
+            im = make_front_runner(prim, sec, SKINS[look["skin"]], HAIRS[look["hair"]], p["g"] == "F",
+                                   style=look["style"], shoe=SHOES[look["shoe"]])
+            return pygame.transform.scale(im, (36, 72))
+        return self.img(key, make)
+
+    def draw_plaque(self, S, x, y, p, rank, crown=False, sel=False):
+        """A Hall of Fame plaque, PLAQUE_W x PLAQUE_H, at (x, y)."""
+        W, H, gold = PLAQUE_W, PLAQUE_H, (255, 215, 0)
+        frame = (156, 116, 52) if crown else (112, 84, 54)
+        if sel:
+            pygame.draw.rect(S, (255, 220, 0), (x - 3, y - 3, W + 6, H + 6), 2)
+        S.fill(frame, (x, y, W, H))
+        pygame.draw.rect(S, shade(frame, 1.35), (x, y, W, H), 2)
+        S.fill((30, 28, 40), (x + 6, y + 6, W - 12, H - 12))
+        S.fill(tuple(p["prim"]), (x + 6, y + 6, W - 12, 3))
+        if rank:
+            self.txt(S, "#%d" % rank, (x + 12, y + 10), self.f12, gold if crown else (225, 225, 235))
+        if crown:
+            self.draw_crown(S, x + W - 24, y + 17)
+        S.fill(shade(tuple(p["prim"]), 0.6), (x + 10, y + 28, 40, 76))
+        S.blit(self.plaque_runner(p), (x + 12, y + 30))
+        cx, cw = x + 56, W - 66
+        school = p["school"] + (" (%s)" % p["state"] if p["state"] else "")
+        self.txt(S, self.fit(school, self.f10, cw), (cx, y + 34), self.f10, (235, 235, 245))
+        self.txt(S, self.fit(p["college"] or "No college", self.f10, cw), (cx, y + 50), self.f10,
+                 (180, 220, 255) if p["college"] else (170, 170, 180))
+        if p["y0"]:
+            self.txt(S, "%d-%d" % (p["y0"], p["y1"]), (cx, y + 66), self.f10, (200, 205, 225))
+        if p["d"]:
+            self.txt(S, "Inducted %s" % p["d"], (cx, y + 84), self.f8, (160, 165, 185))
+        self.txt(S, self.fit(p["name"], self.f12, W - 20), (x + W // 2, y + 110), self.f12, gold, center=True)
+        rows = (("Best 5K", fmt_time(p["best5k"]) if p["best5k"] else "-"), ("Titles", str(p["titles"])),
+                ("Honors", str(p["honors"])), ("Records held", str(p["recs"])), ("Achievements", str(p["badges"])),
+                ("Peak fans", commas(p["fans"])), ("Sponsor money", "$" + commas(p["earned"])))
+        for k, (a, b) in enumerate(rows):
+            yy = y + 130 + k * 14
+            self.txt(S, a, (x + 14, yy), self.f10, (190, 195, 215))
+            self.txt(S, b, (x + W - 14, yy), self.f10, (240, 240, 250), right=True)
+        S.fill(shade(frame, 0.7), (x + 10, y + H - 36, W - 20, 26))
+        self.txt(S, "LEGACY %s" % commas(p["score"]), (x + W // 2, y + H - 32), self.f16, gold, center=True)
 
     # ============================================================ ACHIEVEMENTS: the screen and the banner
     def open_badges(self, back):
@@ -8089,7 +8468,7 @@ class Game(Render):
         keys = self.keys_down(events)
         has_save = os.path.exists(SAVE_PATH)
         opts = ["New Career", "Continue Career" if has_save else "(no saved career)", "Quick Race",
-                "Daily Challenge", "Two Players", "Achievements", "How to Play", "Quit"]
+                "Daily Challenge", "Two Players", "Achievements", "Hall of Fame", "How to Play", "Quit"]
         S = self.ui
         self.draw_title_scene(S, self.t)
         self.txt(S, "CHASING LEGACY", (UI_W // 2, 20), self.f36, (255, 230, 80), center=True)
@@ -8119,8 +8498,10 @@ class Game(Render):
             elif self.sel == 5:
                 self.open_badges("title")
             elif self.sel == 6:
-                self.goto("help")
+                self.open_hof("title")
             elif self.sel == 7:
+                self.goto("help")
+            elif self.sel == 8:
                 pygame.quit()
                 sys.exit()
 
@@ -8145,7 +8526,7 @@ class Game(Render):
             " Summer: home or altitude camp.",
             "- R rankings, N ESPN NEWS, O offers, L your look, A achievements. Q in a preview: quick-sim."
             " Ghost: your best run.",
-            "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
+            "TITLE SCREEN: HALL OF FAME (EVERY FINISHED CAREER) AND MODES (THEY DON'T COUNT FOR A CAREER)",
             "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
             "- Daily Challenge: the same race for everyone each day. Beat the bronze, silver and gold times; keep a streak.",
             "- Two Players: P1 W/A/S/D + Left Shift (kick), P2 arrows + Space (kick). Some laptop keyboards miss",
@@ -9712,10 +10093,7 @@ class Game(Render):
                     c["resume"] = "recruit"
                     self.goto("recruit")
                 else:
-                    c["phase"] = "OVER"
-                    c["resume"] = "gameover"
-                    self.save()
-                    self.goto("gameover")
+                    self.end_career("OVER")
             elif c["phase"] == "COLEND":
                 self.start_college_year(c["col_year"] + 1)
             else:
@@ -11076,6 +11454,13 @@ class Game(Render):
     # ============================================================ CAREER CHARTS
     def open_charts(self, back):
         self.ch_back, self.ch_tab, self.ch_ev = back, 0, 0
+        c, hof = self.C, load_extras()["hof"]
+        if career_over(c):
+            mine = next((q for q in hof if q["cid"] == c.get("cid")), None)
+            self.ch_legacy = "Legacy: %s" % commas(mine["score"] if mine else self.legacy_now())
+        else:
+            self.ch_legacy = "Legacy so far: %s" % commas(self.legacy_now()) + \
+                (" - your best: %s" % commas(hof[0]["score"]) if hof else "")
         self.goto("charts")
 
     def st_charts(self, dt, events):
@@ -11142,6 +11527,7 @@ class Game(Render):
         g, log = c["gender"], c["log"]
         self.bg_ui(S, (16, 22, 40), (24, 34, 48))
         self.title_bar(S, "CAREER CHARTS")
+        self.txt(S, getattr(self, "ch_legacy", ""), (10, 13), self.f10, bar_text_col(tuple(self.title_colors()[0])))
         w = UI_W // len(CHART_TABS)
         for k, name in enumerate(CHART_TABS):
             on = k == self.ch_tab
@@ -12221,10 +12607,7 @@ class Game(Render):
                 self.goto("hub")
                 return
             if pygame.K_q in keys and forced:
-                c["phase"] = "OVER"
-                c["resume"] = "gameover"
-                self.save()
-                self.goto("gameover")
+                self.end_career("OVER")
                 return
         S = self.ui
         S.fill((70, 60, 90))
@@ -12402,10 +12785,7 @@ class Game(Render):
         self.refresh_rivals()
         if c["col_year"] >= 3:
             c["rating"] += diff_rule(c, "col")
-            c["phase"] = "DONE"
-            c["resume"] = "summary"
-            self.save()
-            self.goto("summary")
+            self.end_career("DONE")
         else:
             c["phase"] = "COL"
             c["summer"] = new_summer(diff_rule(c, "col"))     # played on the SUMMER screen
@@ -12426,10 +12806,12 @@ class Game(Render):
                  "Honors earned: %d" % len(c["honors"])]
         for k, l in enumerate(lines):
             self.txt(S, l, (UI_W // 2, 120 + k * 26), self.f12, center=True)
-        self.txt(S, "ENTER - career summary", (UI_W // 2, UI_H - 24), self.f12, center=True)
+        self.txt(S, "ENTER - continue", (UI_W // 2, UI_H - 24), self.f12, center=True)
         self.present(S)
         if pygame.K_RETURN in keys:
-            self.goto("summary")
+            c["resume"] = "induct"
+            self.save()
+            self.goto("induct")
 
     def st_summary(self, dt, events):
         keys = self.keys_down(events)

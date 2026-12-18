@@ -96,6 +96,14 @@ Forty badges to collect, in five rows of eight: Racing, Career, Training & Story
 
 When you earn a badge, a banner slides in at the top of the screen for three seconds (never during a race). Badges belong to the game, not one career: they stay when you start a new career. Careers saved before this update get the badges they already earned, quietly, the first time you open them.
 
+## Hall of Fame
+
+Every career you finish goes into the HALL OF FAME, on the title menu. That includes a high school career that ends without a college offer. When a career ends, an INDUCTION screen comes before the career summary. It shows your plaque, your legacy score and its parts, and where the career ranks, for example "Legacy 1,240 - #2 of 5 careers".
+
+Plaques stand side by side, best first, with a crown on your best career. Each shows your runner, school and college, years, best 5K, titles, honors, records held at the end, achievements, peak fans and sponsor money. LEFT and RIGHT move between plaques, and ENTER opens one with its fitness chart and honors.
+
+The legacy score counts titles, All-American and other honors, records held, best fitness, achievements and peak fans. A title is worth more than any other single honor. A short high school career scores about 100, and a great one about 1,500. During a career, the charts screen shows "Legacy so far" next to your best. The Hall keeps your 50 best careers in this browser (or next to the game on your computer). A career you finished before this update goes in the first time you open it.
+
 ## Controls
 
 | Key | What it does |
