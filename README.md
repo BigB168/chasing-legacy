@@ -64,6 +64,21 @@ After a big race (a win, a podium or a record at a championship, your first win 
 
 Before about one meet in three, pressing ENTER on the hub brings up a card first: exam week, a cold going around, a birthday party the night before the meet, a rival talking trash online, prom, midterms, a transfer rumor and more (24 in all, different in high school and college, cross country and track). Each card has two or three choices, and every choice lists what it does: fatigue, fitness, a stat, confidence, coach trust or fans. Risky choices show their odds, like `1 in 3: you catch it - Fatigue +15`. One choice on every card is marked SAFE and only changes things a little. ESC goes back to the hub and the card waits for you, even if you quit and come back. There is never a card before the first meet of a season, never two meets in a row, and no card repeats in a season.
 
+## Shoes and sponsors
+
+Press G on the hub to open your shoe closet. You start with team XC spikes, team track spikes and team flats. Each pair shows what it is good on, a wear bar and how many races it has left.
+
+- **On race day** the preview has a SHOES line, like `SHOES: < Velo Elite XC spikes  +0.5% today  2 races left >`. Press G to cycle through the pairs that fit the race. It starts on the pair you used last for that kind of race.
+- **Spikes** are the baseline. **Flats** give +0.2% on a flat, dry cross country course, but −0.5% in mud, rain, snow or on a hilly course, and −0.3% on the track.
+- **Team pairs** are free and last 12 races. **Brand pairs** give +0.2% more and last 10. **Elite pairs** give +0.5% more and last 4. A worn-out pair loses its extra and costs −0.2%. A worn team pair is swapped for a fresh one for free. The most any pair can give is +0.7%.
+- Shoes change your race-day speed, not the fitness a race builds.
+- **Sponsors** make offers when your fans pass a level, and the offer waits on the SHOES screen until you take it or turn it down. You can have one sponsor at a time:
+  - a local running store at 25 fans, from junior year (two brand pairs a season);
+  - a national brand at 50 fans, in college (pairs plus $400 a season, with a goal like top 25 at NCAA XC);
+  - a top brand at 80 fans, in college (two elite pairs plus $1000 a season, with an All-American goal).
+- Meet the goal and you get a bonus and the deal renews. Miss it and the deal ends, but you keep your pairs. College money buys extra pairs on the SHOES screen: $150 for a brand pair, $250 for an elite pair.
+- The brands (Velo, Stridewell, Northpeak, Tempo Lab and Fernway) are made up. Your shoe colour stays your shoe colour. Shoes are career only: Quick Race, the Daily Challenge and Two Players don't change.
+
 ## Controls
 
 | Key | What it does |
@@ -76,6 +91,7 @@ Before about one meet in three, pressing ENTER on the hub brings up a card first
 | R | rankings |
 | B | record book |
 | L | your look (on the season screen) |
+| G | shoes (on the season screen and in the race preview) |
 | Q | quick-sim a race (in the race preview) |
 | P | pause |
 | Esc | back / save & quit |

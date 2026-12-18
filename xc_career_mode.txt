@@ -6837,6 +6837,172 @@ def fix_life(c):
     c["life"] = dict(id=p["id"], key=p["key"]) if ok else None
 
 
+# ------------------------------------------------------------------ shoes and sponsors
+SHOE_KINDS = ("xc", "flat", "track")
+SHOE_KIND_NAME = {"xc": "XC spikes", "flat": "flats", "track": "track spikes"}
+SHOE_GOOD = {"xc": "every cross country course", "flat": "flat, dry XC courses; not in mud, rain, snow or hills",
+             "track": "the track"}
+SHOE_TIER = {"team": (0.0, 12), "brand": (0.002, 10), "elite": (0.005, 4)}   # race-day extra, races it lasts
+SHOE_WORN = -0.002         # a worn-out pair loses its extra and costs this
+FLAT_XC_GOOD = 0.002       # flats on a flat, dry cross country course
+FLAT_XC_BAD = -0.005       # ...in mud, rain or snow, or on a hilly course
+FLAT_TRACK = -0.003        # flats on the track
+FLAT_CLIMB = 6.0           # m of climb per km: under this a course is flat
+HILLY_CLIMB = 10.0         # ...and this much or more is hilly
+BRANDS = ("Velo", "Stridewell", "Northpeak", "Tempo Lab", "Fernway")       # made up
+SPONSOR_ORDER = ("local", "national", "top")
+SPONSORS = {"local": dict(name="Local running store", fans=25, money=0, bonus=0),
+            "national": dict(name="National brand", fans=50, money=400, bonus=200),
+            "top": dict(name="Top brand", fans=80, money=1000, bonus=500)}
+PRICES = {"brand": 150, "elite": 250}
+CLOSET_MAX = 12
+GOALS = {("national", "COL"): ("ncaa", 25, "Top 25 at NCAA XC"),
+         ("national", "CIN"): ("ci_ncaa", 999, "Race at the NCAA Indoor Championships"),
+         ("national", "COUT"): ("co_ncaa", 999, "Race at the NCAA Outdoor Championships"),
+         ("top", "COL"): ("ncaa", 40, "All-American at NCAA XC (top 40)"),
+         ("top", "CIN"): ("ci_ncaa", 8, "All-American at NCAA Indoors (top 8)"),
+         ("top", "COUT"): ("co_ncaa", 8, "All-American at NCAA Outdoors (top 8)")}
+
+
+def shoe_left(p):
+    return max(0, SHOE_TIER[p["tier"]][1] - p["wear"])
+
+
+def shoe_effect(p, track, flat, hilly, wet):
+    """Race-day speed from a pair, against team spikes of the right type."""
+    if track:
+        base = FLAT_TRACK if p["kind"] == "flat" else 0.0
+    elif p["kind"] == "flat":
+        base = FLAT_XC_BAD if wet or hilly else FLAT_XC_GOOD if flat else 0.0
+    else:
+        base = 0.0
+    return base + (SHOE_WORN if shoe_left(p) == 0 else SHOE_TIER[p["tier"]][0])
+
+
+def shoe_name(p):
+    if p["tier"] == "team":
+        return "Team " + SHOE_KIND_NAME[p["kind"]]
+    return "%s%s %s" % (p["brand"], " Elite" if p["tier"] == "elite" else "", SHOE_KIND_NAME[p["kind"]])
+
+
+def fits(p, track):
+    return p["kind"] in (("track", "flat") if track else ("xc", "flat"))
+
+
+def course_words(co, wx):
+    """(flat, hilly, wet) for a cross country course on the day."""
+    per_km = co.climb / max(1.0, co.dist / 1000.0)
+    wet = wx.get("kind") in ("rain", "storm", "snow") or "mud" in co.terr
+    return per_km < FLAT_CLIMB, per_km >= HILLY_CLIMB, wet
+
+
+def new_pair(c, kind, tier, brand=""):
+    p = dict(id=c["shoe_n"], kind=kind, tier=tier, brand="" if tier == "team" else brand, wear=0)
+    c["shoe_n"] += 1
+    return p
+
+
+def add_pair(c, p):
+    """Into the closet; past CLOSET_MAX worn non-team pairs go first, then the oldest non-team pair."""
+    c["shoes"].append(p)
+    while len(c["shoes"]) > CLOSET_MAX:
+        others = [s for s in c["shoes"] if s["tier"] != "team"]
+        worn = [s for s in others if shoe_left(s) == 0]
+        c["shoes"].remove((worn or others)[0])
+
+
+def _int(v, lo=0):
+    return int(v) if _num(v) and v >= lo else lo
+
+
+def fix_shoes(c):
+    """The closet and the sponsor bits of a career, defaulted and repaired in place."""
+    seen, shoes, team = set(), [], set()
+    for s in c.get("shoes") if isinstance(c.get("shoes"), list) else []:
+        if not (isinstance(s, dict) and isinstance(s.get("id"), int) and not isinstance(s.get("id"), bool)
+                and s["id"] >= 0 and s["id"] not in seen and s.get("kind") in SHOE_KINDS
+                and s.get("tier") in SHOE_TIER):
+            continue
+        if s["tier"] == "team":
+            if s["kind"] in team:
+                continue
+            team.add(s["kind"])
+        elif s.get("brand") not in BRANDS:
+            continue
+        seen.add(s["id"])
+        wear = min(_int(s.get("wear")), SHOE_TIER[s["tier"]][1])
+        shoes.append(dict(id=s["id"], kind=s["kind"], tier=s["tier"], brand=s["brand"] if s["tier"] != "team" else "",
+                          wear=wear))
+    c["shoes"] = []
+    n = c.get("shoe_n")
+    c["shoe_n"] = max([n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0]
+                      + [s["id"] + 1 for s in shoes])
+    for k in SHOE_KINDS:
+        if k not in team:
+            shoes.insert(0, new_pair(c, k, "team"))
+    for s in shoes:
+        add_pair(c, s)
+    pick = c.get("shoe_pick")
+    by = {s["id"]: s for s in c["shoes"]}
+    c["shoe_pick"] = {k: v for k, v in (pick.items() if isinstance(pick, dict) else [])
+                      if k in ("xc", "track") and isinstance(v, int) and v in by and fits(by[v], k == "track")}
+    sp = c.get("sponsor")
+    if isinstance(sp, dict) and sp.get("level") in SPONSORS and sp.get("brand") in BRANDS:
+        season = sp["season"] if isinstance(sp.get("season"), str) else ""
+        c["sponsor"] = dict(level=sp["level"], brand=sp["brand"], season=season,
+                            since=sp["since"] if isinstance(sp.get("since"), str) else season)
+    else:
+        c["sponsor"] = None
+    of = c.get("offer")
+    c["offer"] = dict(level=of["level"], brand=of["brand"]) \
+        if isinstance(of, dict) and of.get("level") in SPONSORS and of.get("brand") in BRANDS else None
+    no = c.get("spon_no")
+    c["spon_no"] = {k: v for k, v in (no.items() if isinstance(no, dict) else []) if k in SPONSORS and isinstance(v, str)}
+    c["money"], c["earned"] = _int(c.get("money")), _int(c.get("earned"))
+
+
+def offer_level(c, grade, key):
+    """The best sponsor level your fans earn you now that is above your sponsor's and not turned down this season."""
+    have = SPONSOR_ORDER.index(c["sponsor"]["level"]) if c.get("sponsor") else -1
+    best = None
+    for k, lv in enumerate(SPONSOR_ORDER):
+        ok = c["phase"] == "COL" if lv != "local" else (c["phase"] == "COL" or grade >= 11)
+        if k > have and ok and c.get("fans", 0.0) >= SPONSORS[lv]["fans"] and c["spon_no"].get(lv) != key:
+            best = lv
+    return best
+
+
+def season_gifts(level, track):
+    """The pairs a sponsor sends for a season: (kind, tier)."""
+    main = "track" if track else "xc"
+    return {"local": [(main, "brand"), ("flat", "brand")],
+            "national": [(main, "brand"), ("flat", "brand"), (main, "elite")],
+            "top": [(main, "elite"), (main, "elite"), ("flat", "brand")]}[level]
+
+
+def goal_text(level, season):
+    g = GOALS.get((level, season))
+    return g[2] if g else ""
+
+
+def goal_met(c, level, season_key):
+    """Did the season named by season_key ("COL|2027") meet the sponsor's goal? No goal counts as met."""
+    g = GOALS.get((level, season_key.split("|")[0]))
+    if not g:
+        return True
+    kind, top, _ = g
+    return any(e.get("kind") == kind and 0 < e.get("place", 0) <= top and str(e.get("sid", "")).startswith(season_key + "|")
+               for e in c.get("log", []))
+
+
+def gifts_text(level, track):
+    n = {t: sum(1 for _, x in season_gifts(level, track) if x == t) for t in ("elite", "brand")}
+    return " and ".join("%d %s pair%s" % (n[t], t, "" if n[t] == 1 else "s") for t in ("elite", "brand") if n[t])
+
+
+SHOE_SHORT = {"xc": "all XC", "flat": "flat dry XC", "track": "track"}
+
+
 def race_gain(used, delta):
     """Fitness a race builds: more for racing hard (energy spent) and for beating your level."""
     return 0.10 + 0.22 * clamp(used / 90.0, 0.0, 1.0) + clamp(0.035 * delta, -0.08, 0.22)
@@ -6976,6 +7142,7 @@ class Game(Render):
         c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
         fix_values(c)
         fix_life(c)
+        fix_shoes(c)
         if "summer" in c:
             s = fix_summer(c["summer"], c)
             if s is None:
@@ -7191,7 +7358,165 @@ class Game(Render):
         (first cross country races after a full altitude camp) speed you up."""
         alt = ALT_LEGS_BONUS if self.C.get("alt_legs", 0) > 0 and not self.is_track() else 0.0
         return (1.0 - fatigue_penalty(self.C.get("fatigue", 0.0))) * (1.0 + self.taper_bonus(m)) * (1.0 + alt) * \
-            conf_mult(self.C["conf"])
+            conf_mult(self.C["conf"]) * self.shoe_mult()
+
+    # ------------------------------------------------------------ shoes on race day
+    def pair(self, pid):
+        return next((s for s in self.C["shoes"] if s["id"] == pid), None)
+
+    def shoe_eff(self, p):
+        """Race-day speed of pair p on today's preview course and weather."""
+        co = self.pv_course
+        if co.track:
+            return shoe_effect(p, True, False, False, False)
+        return shoe_effect(p, False, *course_words(co, self.pv_wx))
+
+    def shoe_mult(self):
+        """Speed from the pair picked in the preview: exactly 1.0 in team spikes of the right type."""
+        p = self.pair(getattr(self, "pv_shoe", None))
+        return 1.0 + self.shoe_eff(p) if p else 1.0
+
+    def fresh_team_pairs(self):
+        """Worn-out team pairs are handed back new."""
+        for s in list(self.C["shoes"]):
+            if s["tier"] == "team" and shoe_left(s) == 0:
+                self.swap_team(s)
+
+    def swap_team(self, s):
+        """A fresh team pair in place of s; a pick that pointed at s follows it."""
+        c = self.C
+        i = c["shoes"].index(s)
+        c["shoes"][i] = new_pair(c, s["kind"], "team")
+        for k, v in c["shoe_pick"].items():
+            if v == s["id"]:
+                c["shoe_pick"][k] = c["shoes"][i]["id"]
+        return c["shoes"][i]
+
+    # ------------------------------------------------------------ sponsors
+    def season_key(self):
+        return "%s|%d" % (self.C["season"], self.cal_year())
+
+    def note(self, s):
+        self.msg = (self.msg + "   " if self.msg else "") + s
+
+    def deliver(self, level, brand):
+        """A season's pairs (and, in college, money) from a sponsor. Returns what came, in words."""
+        c = self.C
+        track = self.is_track()
+        for kind, tier in season_gifts(level, track):
+            add_pair(c, new_pair(c, kind, tier, brand))
+        cash = SPONSORS[level]["money"] if c["phase"] == "COL" else 0
+        c["money"] += cash
+        c["earned"] += cash
+        return "%s sent %s%s." % (brand, gifts_text(level, track), ", +$%d" % cash if cash else "")
+
+    def sponsor_tick(self):
+        """On the hub, once per new season: judge the season that ended, then renew (or end) the deal."""
+        c = self.C
+        sp = c["sponsor"]
+        key = self.season_key()
+        if not sp or sp["season"] == key:
+            return
+        lv = SPONSORS[sp["level"]]
+        goal = goal_text(sp["level"], sp["season"].split("|")[0])
+        if sp["season"] != sp["since"] and goal:      # the season you signed in isn't judged
+            if not goal_met(c, sp["level"], sp["season"]):
+                c["sponsor"] = None
+                self.note("%s ended your deal: goal missed (%s). You keep your pairs." % (sp["brand"], goal))
+                return
+            c["money"] += lv["bonus"]
+            c["earned"] += lv["bonus"]
+            self.note("%s: goal met (%s), +$%d bonus." % (sp["brand"], goal, lv["bonus"]))
+        sp["season"] = key
+        self.note(self.deliver(sp["level"], sp["brand"]))
+
+    def check_offer(self):
+        """On the hub: an offer when your fans pass a level (a better one replaces one that waits)."""
+        c = self.C
+        key = self.season_key()
+        lv = offer_level(c, self.grade(), key)
+        of = c["offer"]
+        if lv and (not of or SPONSOR_ORDER.index(lv) > SPONSOR_ORDER.index(of["level"])):
+            brand = BRANDS[stable_hash("%s|%s|%s" % (life_who(c), lv, key)) % len(BRANDS)]
+            c["offer"] = dict(level=lv, brand=brand)
+            self.note("Sponsor offer: %s (%s) - press G" % (brand, SPONSORS[lv]["name"].lower()))
+
+    def take_offer(self):
+        c = self.C
+        of = c["offer"]
+        if not of:
+            return
+        key = self.season_key()
+        c["sponsor"] = dict(level=of["level"], brand=of["brand"], season=key, since=key)
+        c["offer"] = None
+        self.note("Signed with %s! %s" % (of["brand"], self.deliver(of["level"], of["brand"])))
+
+    def decline_offer(self):
+        """Keep what you have: no offer at this level or below again this season."""
+        c = self.C
+        of = c["offer"]
+        if not of:
+            return
+        for lv in SPONSOR_ORDER[:SPONSOR_ORDER.index(of["level"]) + 1]:
+            c["spon_no"][lv] = self.season_key()
+        c["offer"] = None
+        self.note("You turned down %s." % of["brand"])
+
+    def buy_brand(self):
+        c = self.C
+        return c["sponsor"]["brand"] if c["sponsor"] else BRANDS[c["shoe_n"] % len(BRANDS)]
+
+    def buy_pair(self, tier, kind=None):
+        """College money buys a pair: brand $150, elite $250."""
+        c = self.C
+        kind = kind or getattr(self, "buy_kind", "xc")
+        price = PRICES[tier]
+        if c["phase"] != "COL":
+            return False
+        if c["money"] < price:
+            self.note("Not enough money: a%s %s pair costs $%d." % ("n" if tier == "elite" else "", tier, price))
+            return False
+        c["money"] -= price
+        p = new_pair(c, kind, tier, self.buy_brand())
+        add_pair(c, p)
+        self.note("Bought %s for $%d." % (shoe_name(p), price))
+        return True
+
+    def default_shoe(self, track):
+        """The pair you used last for this kind of race, unless it's worn out; else team spikes."""
+        c = self.C
+        k = "track" if track else "xc"
+        p = self.pair(c["shoe_pick"].get(k))
+        if p and fits(p, track) and shoe_left(p) > 0:
+            return p["id"]
+        return next(s["id"] for s in c["shoes"] if s["tier"] == "team" and s["kind"] == k)
+
+    def cycle_shoe(self):
+        c = self.C
+        track = self.is_track()
+        ids = [s["id"] for s in c["shoes"] if fits(s, track)]
+        i = ids.index(self.pv_shoe) if self.pv_shoe in ids else -1
+        self.pv_shoe = ids[(i + 1) % len(ids)]
+        c["shoe_pick"]["track" if track else "xc"] = self.pv_shoe
+        self.pv_stats = self.race_stats(self.current_meet())
+        self.pv_plan = player_plan(self.pv_course, self.pv_wx, self.pv_stats)
+
+    def shoe_line(self):
+        p = self.pair(self.pv_shoe)
+        e, left = self.shoe_eff(p), shoe_left(p)
+        return "SHOES: < %s  %s today  %s >" % (
+            shoe_name(p), "+0%" if abs(e) < 0.0005 else "%+.1f%%" % (e * 100),
+            "worn out" if left == 0 else "%d race%s left" % (left, "" if left == 1 else "s"))
+
+    def wear_race_shoe(self):
+        """After a career race: the pair run in gets a race of wear. Returns its race-day speed, which
+        fitness is judged without."""
+        pid, mult = getattr(self, "race_shoe", None) or (None, 1.0)
+        self.race_shoe = None
+        p = self.pair(pid)
+        if p:
+            p["wear"] = min(SHOE_TIER[p["tier"]][1], p["wear"] + 1)
+        return mult
 
     def race_stats(self, m):
         c = self.C
@@ -8039,6 +8364,7 @@ class Game(Render):
                            col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, ghosts={}, **type_stats(rtype))
         fix_values(self.career)
         fix_life(self.career)
+        fix_shoes(self.career)
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -8914,6 +9240,8 @@ class Game(Render):
         keys = self.keys_down(events)
         c = self.C
         S = self.ui
+        self.sponsor_tick()
+        self.check_offer()
         self.bg_ui(S, (16, 24, 44), (30, 50, 40))
         tk = self.my_team_key()
         cols = self.team_colors_key(tk)
@@ -9012,8 +9340,10 @@ class Game(Render):
             self.txt(S, self.fit(self.msg, self.f10, UI_W - 12), (UI_W // 2, UI_H - 42), self.f10, (255, 170, 90),
                      center=True)
         go = "ENTER sit out (injured)" if c.get("injury", 0) > 0 else "ENTER race"
-        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  ESC save & quit" \
-            if c["phase"] == "HS" else go + "   N ESPN news   H honors   B record book   L look   ESC save & quit"
+        shoes = "G shoes (offer!)" if c["offer"] else "G shoes"
+        hint = go + "  R rankings  N ESPN news  O recruiting  H honors  B record book  L look  %s  ESC save & quit" \
+            % shoes if c["phase"] == "HS" else \
+            go + "   N ESPN news   H honors   B record book   L look   %s   ESC save & quit" % shoes
         font = next((f for f in (self.f12, self.f10) if f.size(hint)[0] <= UI_W - 12), self.f8)
         self.txt(S, hint, (UI_W // 2, UI_H - 20), font, center=True)
         self.present(S)
@@ -9035,6 +9365,9 @@ class Game(Render):
             self.goto("records")
         elif pygame.K_l in keys:
             self.open_look()
+        elif pygame.K_g in keys:
+            self.buy_kind = "track" if self.is_track() else "xc"
+            self.goto("shoes")
         elif pygame.K_RETURN in keys and self.current_meet():
             self.msg = ""
             if c.get("injury", 0) > 0:
@@ -9117,6 +9450,8 @@ class Game(Render):
             if f and r.rid == f[0] and not r.player:
                 r.boost = 1.0 + FIRED_BOOST           # called out in your interview: they're fired up
                 self.pv_fired = r.name
+        self.fresh_team_pairs()
+        self.pv_shoe = self.default_shoe(self.is_track())
         self.pv_stats = self.race_stats(m)
         self.pv_plan = player_plan(self.pv_course, self.pv_wx, self.pv_stats)
         g = c["gender"]
@@ -9530,10 +9865,13 @@ class Game(Render):
         e0 = self.pv_stats.get("energy0", 100.0)
         if e0 < 99.5:
             bits.append("legs %d%% (raced earlier today)" % round(e0))
-        self.txt(S, self.fit("Race day: " + "   ".join(bits), self.f10, UI_W - 20), (UI_W // 2, 276), self.f10,
+        self.txt(S, self.fit("Race day: " + "   ".join(bits), self.f10, UI_W - 20), (UI_W // 2, 274), self.f10,
                  self.fatigue_col(c.get("fatigue", 0)), center=True)
+        se = self.shoe_eff(self.pair(self.pv_shoe))
+        self.txt(S, self.shoe_line(), (UI_W // 2, 286), self.f10,
+                 (140, 235, 140) if se > 0.0005 else (255, 120, 100) if se < -0.0005 else (225, 225, 235), center=True)
         if rule:
-            self.txt(S, rule, (UI_W // 2, 296), self.f12, (255, 170, 90), center=True)
+            self.txt(S, rule, (UI_W // 2, 299), self.f12, (255, 170, 90), center=True)
         here = []
         for r in self.pv_field[0]:
             if r.rv and r.rv in c.get("rivals", {}) and r.rv not in [k for k, _ in here]:
@@ -9541,8 +9879,9 @@ class Game(Render):
         if here:
             here.sort(key=lambda x: RIVAL_ORDER.index(x[0]))
             self.txt(S, ("Rivals here: " + "    ".join("%s (%s)" % (n, self.rival_vs(k)) for k, n in here))[:104],
-                     (UI_W // 2, 313), self.f10, RIVAL_COL, center=True)
-        self.txt(S, "ENTER race     Q quick-sim     ESC back", (UI_W // 2, UI_H - 22), self.f12, center=True)
+                     (UI_W // 2, 316), self.f10, RIVAL_COL, center=True)
+        self.txt(S, "ENTER race     Q quick-sim     G shoes     ESC back", (UI_W // 2, UI_H - 22), self.f12,
+                 center=True)
         if self.confirm:
             S.blit(self.img(("dim",), lambda: self.make_overlay_rect(UI_W, UI_H, (0, 0, 0, 170))), (0, 0))
             self.txt(S, "Quick-sim this race?", (UI_W // 2, 130), self.f24, (255, 220, 0), center=True)
@@ -9562,6 +9901,8 @@ class Game(Render):
             self.confirm = True            # Q, not S: S is "ease off" for WASD racers
         elif pygame.K_RETURN in keys:
             go = True
+        elif pygame.K_g in keys:
+            self.cycle_shoe()
         elif pygame.K_LEFT in keys or pygame.K_RIGHT in keys:
             turn = 1 if pygame.K_RIGHT in keys else -1
             self.pv_chase = (self.pv_chase + turn) % (len(self.chase_opts()) + 1)
@@ -9569,6 +9910,7 @@ class Game(Render):
             self.confirm = False
             R, player = self.pv_field
             self.race = Race(m, self.pv_course, R, player, c["gender"], self.pv_stats, self.pv_wx, self.pv_ev)
+            self.race_shoe = (self.pv_shoe, self.shoe_mult())
             self.paused = False
             if sim:
                 self.finish_race(self.race.simulate_all())
@@ -9827,6 +10169,7 @@ class Game(Render):
         race = self.race
         p = race.p
         cm = conf_mult(c["conf"])      # fitness is judged as if confidence were 50: it moves places, not training
+        sm = self.wear_race_shoe()     # ...and as if in team spikes
         place = order.index(p) + 1
         m = race.meet
         g = c["gender"]
@@ -9836,7 +10179,7 @@ class Game(Render):
             entry = dict(meet=m["name"], venue=race.c.venue, kind=m["kind"], place=place, field=len(order),
                          time=p.ftime, tplace=0, nteams=0, ev=race.ev, sid=sid, year=Y)
             c["log"].append(entry)
-            self.process_track(order, entry)
+            self.process_track(order, entry, sm)
             return
         ts = team_scores(order)
         tplace = next((k + 1 for k, (t, s, pl) in enumerate(ts) if t == p.team and not p.indiv), 0)
@@ -9873,7 +10216,7 @@ class Game(Render):
         c["fresh"] = False
         c["alt_legs"] = max(0, c.get("alt_legs", 0) - 1)
         used = race.energy_used()
-        delta = rating_from_t5k(((p.ftime * cm) / fac) / (race.dist / 5000.0) ** 1.06, g) - c["rating"]
+        delta = rating_from_t5k(((p.ftime * cm * sm) / fac) / (race.dist / 5000.0) ** 1.06, g) - c["rating"]
         gain = race_gain(used, delta)
         c["rating"] += gain
         self.res["gain"] = (gain, used, delta, getattr(p, "player_sim", False))
@@ -9954,7 +10297,7 @@ class Game(Render):
                 c["offers"][k] = o
         return new
 
-    def process_track(self, order, entry):
+    def process_track(self, order, entry, sm=1.0):
         c = self.C
         m = self.race.meet
         g = c["gender"]
@@ -9978,7 +10321,7 @@ class Game(Render):
                     tb[ev] = round(r.ftime, 2)
         used = self.race.energy_used()
         # judged on a heat-adjusted time, so a hot day doesn't count as a bad race (PRs stay raw)
-        delta = rating_from_ev_time(p.ftime * weather_speed(self.race.wx) * conf_mult(c["conf"]), g, ev) - \
+        delta = rating_from_ev_time(p.ftime * weather_speed(self.race.wx) * conf_mult(c["conf"]) * sm, g, ev) - \
             ev_rating(c["rating"], self.speed_aff(), ev)
         gain = track_gain(used, delta) * (COL_TRACK_GAIN if c["season"] in ("CIN", "COUT") else 1.0)
         c["rating"] += gain
@@ -10214,6 +10557,144 @@ class Game(Render):
             if ch["odds"]:
                 self.txt(S, odds_text(ch), (32, y + 46), self.f10, (255, 170, 90))
         self.txt(S, "UP/DOWN choose   ENTER choose   ESC back", (UI_W // 2, UI_H - 20), self.f12, center=True)
+
+    # ============================================================ SHOES
+    def shoe_rows(self):
+        """("pair", id) for each pair, then ("take",), ("decline",) when an offer waits, then ("buy", tier) in college."""
+        c = self.C
+        rows = [("pair", s["id"]) for s in c["shoes"]]
+        if c["offer"]:
+            rows += [("take",), ("decline",)]
+        if c["phase"] == "COL":
+            rows += [("buy", "brand"), ("buy", "elite")]
+        return rows
+
+    def st_shoes(self, dt, events):
+        keys = self.keys_down(events)
+        if getattr(self, "buy_kind", None) not in SHOE_KINDS:
+            self.buy_kind = "xc"
+        rows = self.shoe_rows()
+        self.sel = min(self.sel, len(rows) - 1)
+        go = self.menu_nav(keys, len(rows))
+        row = rows[self.sel]
+        if row[0] == "buy" and (pygame.K_LEFT in keys or pygame.K_RIGHT in keys):
+            i = SHOE_KINDS.index(self.buy_kind) + (1 if pygame.K_RIGHT in keys else -1)
+            self.buy_kind = SHOE_KINDS[i % len(SHOE_KINDS)]
+        self.draw_shoes(self.ui, rows, row)
+        self.present(self.ui)
+        if pygame.K_ESCAPE in keys:
+            self.goto("hub")
+        elif go:
+            if row[0] == "pair":
+                p = self.pair(row[1])
+                if p["tier"] == "team" and shoe_left(p) == 0:
+                    self.swap_team(p)
+                    self.note("Fresh %s from the team." % SHOE_KIND_NAME[p["kind"]])
+            elif row[0] == "take":
+                self.take_offer()
+            elif row[0] == "decline":
+                self.decline_offer()
+            elif row[0] == "buy":
+                self.buy_pair(row[1])
+
+    def draw_shoes(self, S, rows, row):
+        c = self.C
+        self.bg_ui(S, (20, 26, 46), (26, 40, 34))
+        self.title_bar(S, "SHOES")
+        for i, r in enumerate(rows):
+            y = 40 + i * 14
+            on = i == self.sel
+            if on:
+                S.fill((50, 62, 100), (8, y - 1, 386, 14))
+            col = (255, 220, 0) if on else (230, 230, 235)
+            if r[0] == "pair":
+                p = self.pair(r[1])
+                left, life = shoe_left(p), SHOE_TIER[p["tier"]][1]
+                self.txt(S, self.fit(shoe_name(p), self.f10, 156), (14, y), self.f10, col)
+                self.txt(S, SHOE_SHORT[p["kind"]], (176, y), self.f10, (170, 200, 230))
+                S.fill((50, 50, 60), (262, y + 3, 60, 6))
+                S.fill((0, 200, 120) if left else (200, 70, 60), (262, y + 3, int(60 * left / life), 6))
+                if left:
+                    self.txt(S, "%d left" % left, (330, y), self.f10, (200, 200, 210))
+                else:
+                    self.txt(S, "worn out", (330, y), self.f10, (255, 120, 100))
+            elif r[0] == "take":
+                of = c["offer"]
+                self.txt(S, "TAKE OFFER: %s (%s)" % (of["brand"], SPONSORS[of["level"]]["name"]), (14, y), self.f10,
+                         col if on else (140, 235, 140))
+            elif r[0] == "decline":
+                self.txt(S, "DECLINE OFFER (keep what you have)", (14, y), self.f10, col if on else (255, 170, 90))
+            else:
+                self.txt(S, "BUY %s pair  < %s%s %s >  $%d" % (
+                    r[1], self.buy_brand(), " Elite" if r[1] == "elite" else "", SHOE_KIND_NAME[self.buy_kind],
+                    PRICES[r[1]]), (14, y), self.f10, col if on else (180, 220, 255))
+        # what the chosen row means
+        if row[0] == "pair":
+            p = self.pair(row[1])
+            what = "Good on %s." % SHOE_GOOD[p["kind"]]
+            if p["tier"] == "team" and shoe_left(p) == 0:
+                what += "  ENTER: a fresh team pair."
+        elif row[0] == "take":
+            what = "Sign with %s. Your old deal ends; you keep your pairs." % c["offer"]["brand"]
+        elif row[0] == "decline":
+            what = "No new deal this season. You keep what you have."
+        else:
+            what = "LEFT/RIGHT: type.  You have $%d." % c["money"]
+        self.txt(S, self.fit(what, self.f10, UI_W - 24), (14, 278), self.f10, (200, 220, 255))
+        # the sponsor panel
+        x, w = 404, UI_W - 412
+        self.panel(S, (x, 40, w, 230))
+        x += 8
+        w -= 16
+        y = 46
+        self.txt(S, "SPONSOR", (x, y), self.f12, (255, 220, 0))
+        y += 16
+        sp = c["sponsor"]
+        track = self.is_track()
+        if sp:
+            self.txt(S, self.fit("%s - %s" % (sp["brand"], SPONSORS[sp["level"]]["name"]), self.f10, w), (x, y),
+                     self.f10)
+            y += 12
+            for line in self.wrap("Each season: " + gifts_text(sp["level"], track) + (
+                    ", $%d" % SPONSORS[sp["level"]]["money"] if c["phase"] == "COL" and SPONSORS[sp["level"]]["money"]
+                    else ""), self.f10, w)[:2]:
+                self.txt(S, line, (x, y), self.f10, (170, 240, 170))
+                y += 12
+            for line in self.wrap("Goal: " + (goal_text(sp["level"], c["season"]) or "none"), self.f10, w)[:2]:
+                self.txt(S, line, (x, y), self.f10, (255, 200, 140))
+                y += 12
+        else:
+            self.txt(S, "None yet", (x, y), self.f10, (180, 180, 190))
+            y += 12
+            for line in self.wrap("Fans bring offers: 25 (from junior year), 50 and 80 (college).", self.f10, w)[:3]:
+                self.txt(S, line, (x, y), self.f8, (180, 180, 190))
+                y += 11
+        y += 4
+        self.txt(S, "Fans: %d" % round(c.get("fans", 0.0)), (x, y), self.f10)
+        y += 12
+        if c["phase"] == "COL":
+            self.txt(S, "Money: $%d" % c["money"], (x, y), self.f10, (140, 235, 140))
+            y += 12
+        self.txt(S, "Career earnings: $%d" % c["earned"], (x, y), self.f10, (200, 200, 210))
+        y += 16
+        of = c["offer"]
+        if of:
+            lv = SPONSORS[of["level"]]
+            self.txt(S, "OFFER WAITING", (x, y), self.f12, (255, 170, 90))
+            y += 15
+            self.txt(S, self.fit("%s - %s" % (of["brand"], lv["name"]), self.f10, w), (x, y), self.f10)
+            y += 12
+            for line in self.wrap("Each season: " + gifts_text(of["level"], track) + (
+                    ", $%d" % lv["money"] if c["phase"] == "COL" and lv["money"] else ""), self.f10, w)[:2]:
+                self.txt(S, line, (x, y), self.f10, (170, 240, 170))
+                y += 12
+            for line in self.wrap("Goal: " + (goal_text(of["level"], c["season"]) or "none"), self.f10, w)[:2]:
+                self.txt(S, line, (x, y), self.f10, (255, 200, 140))
+                y += 12
+        if self.msg:
+            self.txt(S, self.fit(self.msg, self.f10, UI_W - 12), (UI_W // 2, UI_H - 40), self.f10, (255, 170, 90),
+                     center=True)
+        self.txt(S, "UP/DOWN choose   ENTER select   ESC back", (UI_W // 2, UI_H - 20), self.f12, center=True)
 
     # ============================================================ RESULTS SCREEN
     def st_results(self, dt, events):
