@@ -1702,6 +1702,92 @@ def chase_default(recs, mark):
     return min(range(len(recs)), key=lambda k: recs[k]["t"]) if recs else 0
 
 
+GHOST_STEP = 50.0       # your run is kept as your clock at every 50 m
+GHOST_MAX_PTS = 80      # points stored per ghost; longer races are resampled
+GHOSTS_MAX = 300        # ghosts of your best runs kept per career (newest seasons first)
+
+
+def _resample(pts, n=GHOST_MAX_PTS):
+    """At most n points, evenly by index, keeping the first and the last."""
+    if len(pts) <= n:
+        return pts
+    return [pts[i] for i in sorted({int(round(i * (len(pts) - 1) / (n - 1))) for i in range(n)})]
+
+
+def run_profile(trace, dist, ftime):
+    """Your real run in the record ghost's shape: [[distance, share of your time], ...] ending [dist, 1.0].
+    `trace` is your clock at 50, 100, ... m."""
+    pts = [[round(GHOST_STEP * (k + 1), 1), round(clamp(t / ftime, 0.0, 1.0), 5)]
+           for k, t in enumerate(trace) if GHOST_STEP * (k + 1) < dist]
+    pts.append([dist, 1.0])
+    return _resample(pts)
+
+
+def _finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def fix_ghost(g):
+    """A saved ghost made safe to race: {"t", "p", "y"}, or None when it can't be used."""
+    if not isinstance(g, dict) or not _finite(g.get("t")) or not 0 < g["t"] < 100000:
+        return None
+    p = g.get("p")
+    if not isinstance(p, list) or len(p) < 2:
+        return None
+    pts = []
+    for q in p:
+        if not (isinstance(q, (list, tuple)) and len(q) == 2 and _finite(q[0]) and _finite(q[1])):
+            return None
+        d0, f0 = pts[-1] if pts else (0.0, 0.0)
+        if q[0] <= d0 or q[1] < f0 or q[1] > 1.0:
+            return None
+        pts.append([q[0], q[1]])
+    if pts[-1][1] != 1.0:
+        return None
+    y = g.get("y", 0)
+    return {"t": float(g["t"]), "p": _resample(pts), "y": int(y) if _finite(y) else 0}
+
+
+def fix_ghosts(d):
+    """A dict of saved ghosts: string keys, each repaired or dropped, at most GHOSTS_MAX (newest kept)."""
+    if not isinstance(d, dict):
+        return {}
+    out = {}
+    for k, v in d.items():
+        g = fix_ghost(v) if isinstance(k, str) else None
+        if g:
+            out[k] = g
+    if len(out) > GHOSTS_MAX:
+        out = {k: out[k] for k in sorted(out, key=lambda k: -out[k]["y"])[:GHOSTS_MAX]}
+    return out
+
+
+def ghost_key(meet, dist, ev, wx):
+    """Where the ghost of your best run is kept: a built-in course by its key, a home-made one by venue (both with
+    the distance), a track event indoors or outdoors."""
+    if ev:
+        return "tr|%s|%s" % ("in" if wx.get("kind") == "indoor" else "out", ev)
+    co = meet.get("course")
+    if isinstance(co, str):
+        return "xc|%s|%d" % (co, int(dist))
+    return "xcv|%s|%d" % ((co or {}).get("venue", "?"), int(dist))
+
+
+def best_line(b):
+    """The results line for a new best on this course, or "" (first run here, or not faster)."""
+    if not b or not b.get("better") or b.get("old") is None:
+        return ""
+    gap = b["old"] - b["new"]
+    if b.get("chased"):
+        return "NEW COURSE BEST - beat your ghost by %.1fs" % gap
+    return "NEW COURSE BEST - %.1fs faster than your old best" % gap
+
+
+def own_ghost_label(g):
+    """`YOU '27`: your old self, with the season it ran."""
+    return "YOU '%02d" % (g["y"] % 100) if g.get("y") else "YOU"
+
+
 class GhostMark:
     """Stands in for the record ghost in the race view's far-to-near sprite list (center lane)."""
     u, rv, wp = 0.0, None, 0.0
@@ -1782,6 +1868,8 @@ class Race:
         self.marks = track_marks(self.dist) if self.track else []
         self.ghost = None          # dict(short, t, prof) when you chase a record
         self.ghost_drawn = False   # set by the race view each frame
+        self.trace = []            # your clock at each 50 m (one human only): the ghost of your best run
+        self.own_ghost = False     # the ghost is your own best run here
         self.clock = 0.0
         rng = random.Random()
         wmul = weather_speed(wx)
@@ -1994,8 +2082,12 @@ class Race:
             r.target_u += (want - r.target_u) * min(1.0, dt * 0.6)
             r.u += clamp(r.target_u - r.u, -0.35 * dt, 0.35 * dt)
             r.u = clamp(r.u, -0.95, 0.95)
+        solo = self.humans[0].r if len(self.humans) == 1 else None
+        d0 = solo.d if solo is not None else 0.0
         for k, h in enumerate(self.humans):
             self.update_human(h, inps[k] if k < len(inps) else {}, order, pos, dt, sdt)
+        if solo is not None:
+            self.trace_run(solo, d0, self.clock - sdt)
         for r in self.R:
             if not r.done and r.d >= self.dist:
                 r.done = True
@@ -2109,6 +2201,32 @@ class Race:
             self.clock += dt
             guard += 1
         return sorted(self.R, key=lambda r: r.ftime)
+
+    def trace_run(self, r, d0, t0):
+        """Your clock at each 50 m mark crossed this frame (below the finish), for the ghost of your best run."""
+        d1, t1 = r.d, self.clock
+        while True:
+            mark = GHOST_STEP * (len(self.trace) + 1)
+            if mark >= self.dist or mark > d1:
+                return
+            f = clamp((mark - d0) / (d1 - d0), 0.0, 1.0) if d1 > d0 else 1.0
+            self.trace.append(t0 + (t1 - t0) * f)
+
+    def best_run(self):
+        """Your finished run as a ghost {"t", "p"}, or None (two players, not finished, or quick-simmed)."""
+        if len(self.humans) != 1:
+            return None
+        p = self.humans[0].r
+        if not p.done or getattr(p, "player_sim", False) or p.ftime <= 0:
+            return None
+        if len(self.trace) != int(math.ceil(self.dist / GHOST_STEP)) - 1:
+            return None
+        return dict(t=p.ftime, p=run_profile(self.trace, self.dist, p.ftime))
+
+    def set_own_ghost(self, g, short):
+        """Race your best run here: the ghost runs your real splits."""
+        self.ghost = dict(short=short, t=float(g["t"]), prof=[list(q) for q in g["p"]])
+        self.own_ghost = True
 
     def set_ghost(self, short, rec_t):
         """Chase a record: a ghost that runs exactly rec_t on this course, shaped like an even effort."""
@@ -2225,7 +2343,19 @@ def load_extras():
     for k in ("quick", "two", "daily"):
         if not isinstance(d.get(k), dict):
             d[k] = {}
+    d["ghosts"] = fix_mode_ghosts(d.get("ghosts"))
     return d
+
+
+def fix_mode_ghosts(g):
+    """The extras' ghosts made safe: {"quick": {"<course>|<dist>": ghost}, "daily": {"date", "gender", "g"} or {}}."""
+    g = g if isinstance(g, dict) else {}
+    daily, d = {}, g.get("daily")
+    if isinstance(d, dict) and _iso_date(d.get("date")) and d.get("gender") in ("M", "F"):
+        best = fix_ghost(d.get("g"))
+        if best:
+            daily = {"date": d["date"], "gender": d["gender"], "g": best}
+    return {"quick": fix_ghosts(g.get("quick")), "daily": daily}
 
 
 def save_extras(d):
@@ -2456,7 +2586,8 @@ def setup_cdef(course):
     return COURSES[key] if kind == "xc" else venue_cdef(key)
 
 
-QUICK_DEFAULT = dict(course=course_options()[0][0], dist=5000, wx="random", level=2, gender="M", size=25, field=1)
+QUICK_DEFAULT = dict(course=course_options()[0][0], dist=5000, wx="random", level=2, gender="M", size=25, field=1,
+                     ghost=1)
 TWO_DEFAULT = dict(course=course_options()[0][0], dist=5000, wx="random", gender="M", p1=2, p2=2, cpu=8)
 SETUP_DEFAULT = {"quick": QUICK_DEFAULT, "two": TWO_DEFAULT}
 RUNNER_KEYS = {"quick": ("level",), "two": ("p1", "p2")}
@@ -2483,7 +2614,8 @@ def setup_rows(kind, s, career):
     if kind == "quick":
         rows += [("level", "Runner", runners), ("gender", "Division", divs),
                  ("size", "Field size", [(n, str(n)) for n in ((10, 25, 50, 70) if xc else (8, 12))]),
-                 ("field", "Field", [(0, "Easier"), (1, "Even"), (2, "Tougher")])]
+                 ("field", "Field", [(0, "Easier"), (1, "Even"), (2, "Tougher")]),
+                 ("ghost", "Ghost", [(1, "Your best"), (0, "Off")])]
     else:
         rows += [("gender", "Division", divs), ("p1", "Player 1", runners), ("p2", "Player 2", runners),
                  ("cpu", "Computer runners", [(0, "None"), (8, "8"), (20, "20")])]
@@ -2518,7 +2650,7 @@ def fix_setup(kind, s, career):
         s["dist"] = min(rows["dist"], key=lambda v: (abs(_metres(v) - want), _metres(v)))
     if s["wx"] not in rows["wx"]:
         s["wx"] = rows["wx"][0]
-    for k in ("size", "field", "cpu"):
+    for k in ("size", "field", "cpu", "ghost"):
         if k in rows and s[k] not in rows[k]:
             want = s[k] if isinstance(s[k], (int, float)) else base[k]
             s[k] = min(rows[k], key=lambda v: (abs(v - want), v))
@@ -6269,6 +6401,7 @@ class Game(Render):
         self.signings = None
         self.meet_events, self.meet_results, self.ev_i, self.cel_i = [], [], 0, 0
         self.mode, self.ms, self.mres, self.mspec, self.mcareer, self.mpreview = None, None, None, None, None, None
+        self.mbest = None
         self.dcache, self.dday, self.dlast = {}, None, (None, False)
         self.vignette = self.make_vignette()
         load_color_csv()
@@ -6335,6 +6468,7 @@ class Game(Render):
         self.world.d.setdefault("records", {})
         self.world.d.setdefault("rec_news", [])
         c.setdefault("rec_seen", 0)
+        c["ghosts"] = fix_ghosts(c.get("ghosts"))
         if c.get("rtype") not in RTYPE_NAMES:
             c["rtype"] = "Balanced"
         c["look"] = fix_look(c.get("look"), c["name"], c["gender"] == "F")
@@ -6668,7 +6802,8 @@ class Game(Render):
             "SEASONS",
             "- XC in the fall, track in the spring (max 3 events). Recruiting opens junior year."
             " Summer: home or altitude camp.",
-            "- R rankings, N ESPN NEWS (every week's rankings), O offers, L your look. Q in a race preview = quick-sim.",
+            "- R rankings, N ESPN NEWS, O offers, L your look. Q in a preview = quick-sim."
+            " Your best run comes back as a ghost.",
             "MODES (ON THE TITLE SCREEN - NOTHING HERE COUNTS TOWARD YOUR CAREER)",
             "- Quick Race: pick a course, distance, weather and field, and race a level or your career runner.",
             "- Daily Challenge: the same race for everyone each day. Beat the bronze, silver and gold times; keep a streak.",
@@ -6815,6 +6950,10 @@ class Game(Render):
         self.txt(S, "Today's best %s   -   Streak: %d day%s" % (fmt_time(e.get("best", me.ftime)), n,
                                                                 "" if n == 1 else "s"),
                  (UI_W // 2, y + 128), self.f12, (255, 200, 120), center=True)
+        b = self.mbest
+        if b and b["chased"] and b["better"] and b["old"] is not None:
+            self.txt(S, "You beat your ghost by %.1fs" % (b["old"] - b["new"]), (UI_W // 2, y + 146), self.f12,
+                     (255, 230, 0), center=True)
         self.txt(S, "ENTER try again   ESC back", (UI_W // 2, UI_H - 22), self.f10, (200, 200, 200), center=True)
         self.present(S)
 
@@ -6823,9 +6962,46 @@ class Game(Render):
         if self.mode != "daily":
             self.mspec = setup_spec(self.mode, self.ms, self.mcareer, random.Random())
         self.race = make_mode_race(self.mspec, random.Random())
+        if self.mode == "daily" or (self.mode == "quick" and self.ms["ghost"]):
+            g = self.mode_best(load_extras(), self.race.dist)
+            if g:
+                self.race.set_own_ghost(g, "YOU")
         self.paused = False
         self.mres = None
         self.goto("mrace")
+
+    def mode_slot(self):
+        """Where this Quick Race setup keeps its ghost ("<course>|<dist>"), or None for other modes."""
+        return "%s|%s" % (self.ms["course"], self.ms["dist"]) if self.mode == "quick" else None
+
+    def mode_best(self, ex, dist):
+        """Your best run for this Quick Race setup, or today's best in the Daily, if it is this long; else None."""
+        gh = ex["ghosts"]
+        if self.mode == "quick":
+            g = gh["quick"].get(self.mode_slot())
+        elif self.mode == "daily":
+            d = gh["daily"]
+            g = d["g"] if d and (d["date"], d["gender"]) == (self.dday["date"], self.dday["gender"]) else None
+        else:
+            return None
+        return g if g and g["p"][-1][0] == dist else None
+
+    def keep_mode_best(self, race, ex):
+        """Keep a faster (or first) Quick Race or Daily run as your ghost in ex; dict(new, old, chased, better),
+        or None (Two Players)."""
+        new = race.best_run()
+        if new is None or self.mode not in ("quick", "daily"):
+            return None
+        old = self.mode_best(ex, race.dist)
+        better = old is None or faster_shown(new["t"], old["t"])
+        if better:
+            g = dict(new, y=0)
+            if self.mode == "quick":
+                ex["ghosts"]["quick"][self.mode_slot()] = g
+                ex["ghosts"]["quick"] = fix_ghosts(ex["ghosts"]["quick"])
+            else:
+                ex["ghosts"]["daily"] = dict(date=self.dday["date"], gender=self.dday["gender"], g=g)
+        return dict(new=new["t"], old=old["t"] if old else None, chased=race.own_ghost, better=better)
 
     def setup_preview(self):
         """(course line, even pace line) for the setup screen, worked out once per change."""
@@ -6845,7 +7021,8 @@ class Game(Render):
                 t = even_pace_time(cdef, spec["dist"], spec["ev"], wx, pp, s["gender"])
                 lines.append("%s: even pace about %s" % (pp["name"], fmt_time(t)))
             where = "%s, %s" % (cdef["venue"], cdef["city"]) if xc else cdef["venue"]
-            self.mpreview = (where, "   ".join(lines))
+            best = self.mode_best(load_extras(), spec["dist"]) if self.mode == "quick" else None
+            self.mpreview = (where, "   ".join(lines), best)
         return self.mpreview
 
     def draw_setup(self, S, kind, title):
@@ -6859,10 +7036,13 @@ class Game(Render):
             col = (255, 220, 0) if on else (230, 230, 230)
             self.txt(S, label, (64, yy), self.f12, col)
             txt = next((t for v, t in opts if v == self.ms[key]), str(self.ms[key]))
+            if key == "ghost" and self.ms[key]:
+                best = self.setup_preview()[2]
+                txt += " %s" % fmt_time(best["t"]) if best else " (none yet)"
             if on and len(opts) > 1:
                 txt = "<  %s  >" % txt
             self.txt(S, self.fit(txt, self.f12, 330), (400, yy), self.f12, col, center=True)
-        where, pace = self.setup_preview()
+        where, pace, _ = self.setup_preview()
         py = y + 40 + 24 * len(rows)
         self.txt(S, self.fit(where, self.f10, UI_W - 40), (UI_W // 2, py), self.f10, (180, 220, 255), center=True)
         self.txt(S, self.fit(pace, self.f10, UI_W - 40), (UI_W // 2, py + 16), self.f10, (200, 255, 200), center=True)
@@ -7040,13 +7220,16 @@ class Game(Render):
     def end_mode_race(self):
         race = self.race
         self.mres = dict(order=race.finish_sim(), humans=[h.r for h in race.humans])
+        ex = load_extras()
+        self.mbest = self.keep_mode_best(race, ex)
         if self.mode == "daily":
             d = self.dday
-            ex = load_extras()
             self.dlast = record_daily(ex, d["date"], d["gender"], self.mres["humans"][0].ftime, d["targets"])
             save_extras(ex)
             self.goto("dresult")
             return
+        if self.mbest and self.mbest["better"]:
+            save_extras(ex)
         self.goto("mresults")
 
     def pace_text(self, r, dist, track):
@@ -7094,6 +7277,9 @@ class Game(Render):
                                  self.f10, UI_W - 40), (UI_W // 2, 56), self.f10, (190, 210, 240), center=True)
             self.panel(S, (90, 72, UI_W - 180, 192))
             self.draw_order(S, order, mine, 90, 82, UI_W - 180, 10)
+            line = best_line(self.mbest)
+            if line:
+                self.txt(S, line, (UI_W // 2, 272), self.f12, (255, 230, 0), center=True)
         self.txt(S, "ENTER race again   C change setup   ESC title", (UI_W // 2, UI_H - 22), self.f10,
                  (200, 200, 200), center=True)
         self.present(S)
@@ -7326,7 +7512,7 @@ class Game(Render):
                            phase="HS", year=0, col_year=0, season="XC", schedule=[], idx=0, events=[],
                            alive={}, log=[], xc_perfs=[], track_pb={}, col_perfs=[], honors=[], offers={},
                            recruit_score=0, committed=None, college=None, flags={}, resume="hub",
-                           col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, **type_stats(rtype))
+                           col_pb={"in": {}, "out": {}}, col_std={}, ncaa_q=[], rec_seen=0, ghosts={}, **type_stats(rtype))
         self.world.d["records"], self.world.d["rec_news"] = {}, []
         self.make_rivals()
         self.start_hs_year(0)
@@ -8403,7 +8589,13 @@ class Game(Render):
             dist = int(m.get("dist", 5000))
             self.pv_recs = self.race_records(m, dist=dist)
             mark = xc_flat_time(c["rating"], g, dist) * self.pv_course.ref_factor(g)
-        self.pv_chase = chase_default(self.pv_recs, mark)
+        g = c["ghosts"].get(ghost_key(m, self.pv_course.dist, self.pv_ev, self.pv_wx))
+        self.pv_best = g if g and g["p"][-1][0] == self.pv_course.dist else None
+        self.pv_chase = 0 if self.pv_best else chase_default(self.pv_recs, mark)
+
+    def chase_opts(self):
+        """What the ghost can run in the preview: your best here first (when you have one), then the records."""
+        return ([self.pv_best] if self.pv_best else []) + self.pv_recs
 
     # ------------------------------------------------------------ fields
     def mk_runner(self, rec, key, abbr, rng, rating=None, indiv=False, player=False):
@@ -8828,7 +9020,7 @@ class Game(Render):
             go = True
         elif pygame.K_LEFT in keys or pygame.K_RIGHT in keys:
             turn = 1 if pygame.K_RIGHT in keys else -1
-            self.pv_chase = (self.pv_chase + turn) % (len(self.pv_recs) + 1)
+            self.pv_chase = (self.pv_chase + turn) % (len(self.chase_opts()) + 1)
         if go:
             self.confirm = False
             R, player = self.pv_field
@@ -8837,8 +9029,11 @@ class Game(Render):
             if sim:
                 self.finish_race(self.race.simulate_all())
             else:
-                if self.pv_chase < len(self.pv_recs):
-                    rec = self.pv_recs[self.pv_chase]
+                opts = self.chase_opts()
+                if self.pv_best and self.pv_chase == 0:
+                    self.race.set_own_ghost(self.pv_best, own_ghost_label(self.pv_best))
+                elif self.pv_chase < len(opts):
+                    rec = opts[self.pv_chase]
                     self.race.set_ghost(rec["short"], rec["t"])
                 self.goto("race")
 
@@ -8850,8 +9045,12 @@ class Game(Render):
             self.txt(S, r["label"], (40, yy), self.f10, col)
             self.txt(S, fmt_time(r["t"]), (250, yy), self.f10, col, right=True)
             self.txt(S, ("%s, %s (%d)" % (r["n"], r["team"], r["y"]))[:52], (262, yy), self.f10, col)
-        if self.pv_chase < len(self.pv_recs):
-            r = self.pv_recs[self.pv_chase]
+        opts = self.chase_opts()
+        if self.pv_best and self.pv_chase == 0:
+            g = self.pv_best
+            what = "YOUR BEST %s" % fmt_time(g["t"]) + (" (%d)" % g["y"] if g["y"] else "")
+        elif self.pv_chase < len(opts):
+            r = opts[self.pv_chase]
             what = "%s %s" % (r["short"], fmt_time(r["t"]))
         else:
             what = "NO GHOST"
@@ -8885,6 +9084,33 @@ class Game(Render):
             self.finish_race(race.finish_sim())
 
     # ============================================================ RESULTS PROCESSING
+    def keep_best(self, race):
+        """Save your run as the ghost of your best here when it is faster (or the first); what changed, for the
+        results line: dict(new, old, chased, better), or None when the run doesn't count (quick-sim)."""
+        new = race.best_run()
+        if new is None:
+            return None
+        c = self.C
+        key = ghost_key(race.meet, race.dist, race.ev, race.wx)
+        old = c["ghosts"].get(key)
+        if old and old["p"][-1][0] != race.dist:
+            old = None
+        better = old is None or faster_shown(new["t"], old["t"])
+        if better:
+            c["ghosts"][key] = dict(new, y=self.cal_year())
+            if len(c["ghosts"]) > GHOSTS_MAX:
+                c["ghosts"] = fix_ghosts(c["ghosts"])
+        return dict(new=new["t"], old=old["t"] if old else None, chased=race.own_ghost, better=better)
+
+    def result_banner(self, r):
+        """The results banner: records you broke, then a new course best, then others' records."""
+        recs = list(r.get("records") or [])
+        line = best_line(r.get("best"))
+        if not line:
+            return recs
+        return [x for x in recs if x.get("mine")] + [dict(text=line, mine=True)] + \
+            [x for x in recs if not x.get("mine")]
+
     def finish_race(self, order):
         c = self.C
         race = self.race
@@ -8925,6 +9151,7 @@ class Game(Render):
         self.res = dict(order=order, teams=ts, entry=entry, player=p, track=False)
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, dist=race.dist)
+        self.res["best"] = self.keep_best(race)
         c["fresh"] = False
         c["alt_legs"] = max(0, c.get("alt_legs", 0) - 1)
         used = race.energy_used()
@@ -9064,6 +9291,7 @@ class Game(Render):
                         gain=(gain, used, delta, getattr(p, "player_sim", False)))
         self.res["rivals"] = self.score_rivals(order)
         self.res["records"] = self.check_records(order, m, ev)
+        self.res["best"] = self.keep_best(self.race)
         self.goto("results")
 
     def college_track_result(self, kind, ev, place, t, Y, note):
@@ -9111,7 +9339,7 @@ class Game(Render):
                  (UI_W // 2, 33), self.f12, center=True)
         self.panel(S, (8, 50, 380 if not r["track"] else 624, 248))
         self.txt(S, "INDIVIDUAL", (16, 54), self.f10, (255, 220, 0))
-        recs = r.get("records") or []
+        recs = self.result_banner(r)
         nrow = 11 if recs else 14
         rows = list(enumerate(r["order"][:nrow], 1))
         pidx = r["order"].index(r["player"]) + 1

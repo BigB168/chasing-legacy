@@ -42,6 +42,10 @@ Every summer you choose: **stay home** for a safe fitness boost, or go to **alti
 
 The race screen is drawn at twice the detail it was: runners with shading, bib numbers and a real running stride; fists that swing with your arms; textured grass and paths with pebbles, footprints and puddles that show the sky; trees that turn from green to gold to bare across September, October and November; tents, fences and a finish chute along the course; and stadiums with rows of seats, aisles, railings and field-event gear on the infield. It runs as fast as before, in the browser too.
 
+## Ghost of your best run
+
+The game remembers your real run on every course and distance (cross country, and each track event indoors and out). The next time you race there, the CHASE line on the race preview starts on **YOUR BEST**, and your old self runs beside you as a pale blue ghost labelled with the season it ran (`YOU '27`). It runs your real splits, surges and fades included. Beat it and the results say `NEW COURSE BEST - beat your ghost by 6.2s`. Quick Race keeps your best for each course and distance (switch the ghost off on the setup screen), and the Daily Challenge runs today's best with you. Quick-simmed races and Two Players don't record a ghost.
+
 ## Controls
 
 | Key | What it does |
