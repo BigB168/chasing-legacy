@@ -528,6 +528,9 @@ def shade(c, f):
     return (clamp(int(c[0] * f), 0, 255), clamp(int(c[1] * f), 0, 255), clamp(int(c[2] * f), 0, 255))
 
 
+shade_col = shade        # for code that names its own shade()
+
+
 def stable_hash(s):
     h = 2166136261
     for ch in str(s):
@@ -4720,7 +4723,7 @@ class PixelFont:
         self.height, self.ascent = height, ascent
         self.rows = len(glyphs["A"])
         self.top = ascent - (self.rows - 2) * scale        # y of the cap line
-        self.gcache, self.tcache = {}, {}
+        self.gcache, self.tcache, self.gtint = {}, {}, {}
 
     def get_height(self):
         return self.height
@@ -4757,6 +4760,18 @@ class PixelFont:
             self.gcache[ch] = im
         return im
 
+    def tinted(self, ch, col):
+        """The glyph in one colour, kept: a new string is built from these, with no colour pass of its own
+        (in the browser that pass is the slow part of a race clock that changes every frame)."""
+        im = self.gtint.get((ch, col))
+        if im is None:
+            if len(self.gtint) >= self.CACHE_MAX:
+                self.gtint.clear()
+            im = self.glyph(ch).copy()
+            im.fill(col + (255,), special_flags=pygame.BLEND_RGBA_MULT)
+            self.gtint[(ch, col)] = im
+        return im
+
     def render(self, text, antialias=False, color=(255, 255, 255), background=None):
         t = font_text(text)
         col = (int(color[0]), int(color[1]), int(color[2]))
@@ -4769,9 +4784,8 @@ class PixelFont:
         x = 0
         for ch in t:
             if ch != " ":
-                im.blit(self.glyph(ch), (x, self.top))
+                im.blit(self.tinted(ch, col), (x, self.top))
             x += (self.glyph_w(ch) + 1) * self.scale
-        im.fill(col + (255,), special_flags=pygame.BLEND_RGBA_MULT)
         if background:
             bg = pygame.Surface((w, h), pygame.SRCALPHA)
             bg.fill(tuple(background)[:3] + (255,))
@@ -5483,75 +5497,95 @@ class Render:
         puddle_sky = self.sky_colors(wk)[1] if wk in ("rain", "storm") else None
         edge = EDGE_SNOW if wk == "snow" else (EDGE_SAND if c.style == "desert" else EDGE_COL)
         later = None
+        # The strips near to far. Hot: names are local and clamp() is written out (same values, fewer calls).
+        half, ys, curve, terr, decals = c.half, c.y, c.curve, c.terr, c.decals
+        fill, polygon, set_clip = S.fill, pygame.draw.polygon, S.set_clip
+        track, arch_at, last = c.track, c.arch_at, c.n - 1
+        dark = self.terr_dark
+        lo, hi, ylo, yhi, top_min, mid = -BIG, BIG, -500 * RS, 2000 * RS, -10 * RS, W / 2
         for n in range(DRAW):
             i = ci + n
-            if i >= c.n - 1:
+            if i >= last:
                 break
             z1 = (i - OFF) * SEG - cam_d
             z2 = z1 + SEG
             if z2 <= 0.25:
                 x += dx
-                dx += c.curve[i]
+                dx += curve[i]
                 continue
-            s1 = FOCAL / max(z1, 0.25)
+            s1 = FOCAL / (z1 if z1 > 0.25 else 0.25)
             s2 = FOCAL / z2
-            X1 = W / 2 + (x - cam_x) * s1
-            Y1 = HORIZON + (cam_y - c.y[i]) * s1
-            X2 = W / 2 + (x + dx - cam_x) * s2
-            Y2 = HORIZON + (cam_y - c.y[i + 1]) * s2
+            X1 = mid + (x - cam_x) * s1
+            Y1 = HORIZON + (cam_y - ys[i]) * s1
+            X2 = mid + (x + dx - cam_x) * s2
+            Y2 = HORIZON + (cam_y - ys[i + 1]) * s2
             proj[n] = (i, X1, Y1, s1, X2, Y2, s2, maxy, z1)
             x += dx
-            dx += c.curve[i]
+            dx += curve[i]
             if Y2 >= Y1 or Y2 >= maxy:
                 continue
             stripe = (i // 3) % 2
-            fz = clamp(z1 / 140.0, 0, 1) if fog else 0.0
+            fz = (0 if z1 / 140.0 < 0 else 1 if z1 / 140.0 > 1 else z1 / 140.0) if fog else 0.0
             gcol = grass[stripe]
-            tcol = TERRAIN_COL[c.terr[i]]
+            tcol = TERRAIN_COL[terr[i]]
             if stripe:
-                tcol = shade(tcol, 0.93)
+                d = dark.get(tcol)
+                if d is None:
+                    d = dark[tcol] = shade(tcol, 0.93)
+                tcol = d
             gcol0, tcol0 = gcol, tcol
             if fz > 0:
                 gcol = tuple(int(lerp(gcol[q], fogc[q], fz)) for q in range(3))
                 tcol = tuple(int(lerp(tcol[q], fogc[q], fz)) for q in range(3))
-            top = max(-10 * RS, int(Y2))
-            bot = int(min(Y1, maxy)) + 1
-            S.fill(gcol, (0, top, W, max(1, bot - top)))
-            hw = c.half[i]
+            top = int(Y2)
+            if top < top_min:
+                top = top_min
+            bot = int(Y1 if Y1 <= maxy else maxy) + 1
+            fill(gcol, (0, top, W, bot - top if bot - top > 1 else 1))
+            hw = half[i]
             cut = (0, 0, W, int(maxy) + 1) if Y1 > maxy + 0.001 else None   # a nearer crest hides the near part
             if cut:
-                S.set_clip(cut)
-            pts = [(clamp(X1 - hw * s1, -BIG, BIG), clamp(Y1, -500 * RS, 2000 * RS)),
-                   (clamp(X1 + hw * s1, -BIG, BIG), clamp(Y1, -500 * RS, 2000 * RS)),
-                   (clamp(X2 + hw * s2, -BIG, BIG), Y2), (clamp(X2 - hw * s2, -BIG, BIG), Y2)]
+                set_clip(cut)
+            yc = ylo if Y1 < ylo else yhi if Y1 > yhi else Y1
+            v = X1 - hw * s1
+            p0 = (lo if v < lo else hi if v > hi else v, yc)
+            v = X1 + hw * s1
+            p1 = (lo if v < lo else hi if v > hi else v, yc)
+            v = X2 + hw * s2
+            p2 = (lo if v < lo else hi if v > hi else v, Y2)
+            v = X2 - hw * s2
+            pts = [p0, p1, p2, (lo if v < lo else hi if v > hi else v, Y2)]
             near = n < NEAR_DETAIL
-            if near and not c.track and EDGE_W * s1 >= 1:
+            if near and not track and EDGE_W * s1 >= 1:
                 ew = hw + EDGE_W
                 ecol = edge if fz <= 0 else tuple(int(lerp(edge[q], fogc[q], fz)) for q in range(3))
-                pygame.draw.polygon(S, ecol, [(clamp(X1 - ew * s1, -BIG, BIG), pts[0][1]),
-                                              (clamp(X1 + ew * s1, -BIG, BIG), pts[1][1]),
-                                              (clamp(X2 + ew * s2, -BIG, BIG), Y2), (clamp(X2 - ew * s2, -BIG, BIG), Y2)])
-            pygame.draw.polygon(S, tcol, pts)
-            if c.track:
+                v1, v2, v3, v4 = X1 - ew * s1, X1 + ew * s1, X2 + ew * s2, X2 - ew * s2
+                polygon(S, ecol, [(lo if v1 < lo else hi if v1 > hi else v1, yc),
+                                  (lo if v2 < lo else hi if v2 > hi else v2, yc),
+                                  (lo if v3 < lo else hi if v3 > hi else v3, Y2),
+                                  (lo if v4 < lo else hi if v4 > hi else v4, Y2)])
+            polygon(S, tcol, pts)
+            if track:
                 if n < 70:
                     for ln in range(0, 9):
                         o = -hw + ln * hw / 4.0
-                        pygame.draw.line(S, (240, 240, 240), (clamp(X1 + o * s1, -BIG, BIG), pts[0][1]),
-                                         (clamp(X2 + o * s2, -BIG, BIG), Y2))
-                if i in c.arch_at:
-                    pygame.draw.polygon(S, (250, 250, 250), [pts[0], pts[1], (pts[1][0], pts[1][1] - max(1, 0.5 * s1)),
-                                                             (pts[0][0], pts[0][1] - max(1, 0.5 * s1))])
+                        v1, v2 = X1 + o * s1, X2 + o * s2
+                        pygame.draw.line(S, (240, 240, 240), (lo if v1 < lo else hi if v1 > hi else v1, yc),
+                                         (lo if v2 < lo else hi if v2 > hi else v2, Y2))
+                if i in arch_at:
+                    pygame.draw.polygon(S, (250, 250, 250), [p0, p1, (p1[0], p1[1] - max(1, 0.5 * s1)),
+                                                             (p0[0], p0[1] - max(1, 0.5 * s1))])
             clipped = cut
             if later:                   # the nearer strip's marks go over this strip, so it can't cut off their far half
                 if later[0] != cut:
-                    S.set_clip(later[0])
+                    set_clip(later[0])
                 self.draw_decals(S, *later[1:])
                 clipped = later[0]
             later = None
-            if near and c.decals[i]:
-                later = (cut, c.decals[i], X1, Y1, s1, X2, Y2, s2, hw, tcol0, gcol0, puddle_sky, fz)
+            if near and decals[i]:
+                later = (cut, decals[i], X1, Y1, s1, X2, Y2, s2, hw, tcol0, gcol0, puddle_sky, fz)
             if clipped:
-                S.set_clip(None)
+                set_clip(None)
             maxy = Y2
         if later:
             if later[0]:
@@ -5582,6 +5616,11 @@ class Render:
         snow = wk == "snow"
         shk = shadow_kind(wk)
         season = leaf_season((getattr(race, "meet", None) or {}).get("month", 10))
+        mo = {"green": 9, "fall": 10, "late": 11}[season]
+        bg = c.bg
+        scen, props = c.scen, c.props
+        blit_world = self.blit_world
+        looks = {}                  # (kind, var) -> (image, height in metres): the same for the whole frame
         for n in range(DRAW - 1, -1, -1):
             pr = proj[n]
             if pr is None:
@@ -5589,25 +5628,26 @@ class Render:
             i, X1, Y1, s1, X2, Y2, s2, clip, z1 = pr
             if Y1 < -50 * RS or (fog and z1 > 170):
                 continue
-            hw = c.half[i]
-            for kind, side, off, var in c.scen[i]:
-                sx = X1 + side * (hw + off) * s1
-                if kind == "tree":
-                    mo = {"green": 9, "fall": 10, "late": 11}[season]
-                    im = self.img(("tree", var, c.bg, snow, season), lambda: make_tree_img(var, c.bg, snow, mo))
-                    hm = tree_world_h(var, c.bg)
-                elif kind == "flag":
-                    im = self.img(("flag", var), lambda: make_flag_img(var))
-                    hm = 1.3
-                else:
-                    ff = int(self.t * 4 + var) % FAN_FRAMES
-                    im = self.img(("fan", var, snow, ff), lambda: make_fan_img(var, snow, ff))
-                    hm = 1.7
-                self.blit_world(S, im, sx, Y1, hm * s1, clip)
+            hw = half[i]
+            for kind, side, off, var in scen[i]:
+                got = looks.get((kind, var))
+                if got is None:
+                    if kind == "tree":
+                        got = (self.img(("tree", var, bg, snow, season), lambda: make_tree_img(var, bg, snow, mo)),
+                               tree_world_h(var, bg))
+                    elif kind == "flag":
+                        got = (self.img(("flag", var), lambda: make_flag_img(var)), 1.3)
+                    else:
+                        ff = int(self.t * 4 + var) % FAN_FRAMES
+                        got = (self.img(("fan", var, snow, ff), lambda: make_fan_img(var, snow, ff)), 1.7)
+                    looks[(kind, var)] = got
+                blit_world(S, got[0], X1 + side * (hw + off) * s1, Y1, got[1] * s1, clip)
             if n < PROP_NEAR:
-                for kind, side, off, var in c.props[i]:
-                    im = self.prop_img(race, kind, var, snow)
-                    self.blit_world(S, im, X1 + side * (hw + off) * s1, Y1, PROP_H[kind] * s1, clip)
+                for kind, side, off, var in props[i]:
+                    im = looks.get(("prop", kind, var))
+                    if im is None:
+                        im = looks[("prop", kind, var)] = self.prop_img(race, kind, var, snow)
+                    blit_world(S, im, X1 + side * (hw + off) * s1, Y1, PROP_H[kind] * s1, clip)
             if not c.track and n < 80 and i % 2 == 0:
                 self.draw_tape(S, proj, n, c, clip, clamp(z1 / 140.0, 0, 1) if fog else 0.0)
             if i in c.arch_at and not c.track:
@@ -5722,13 +5762,31 @@ class Render:
         return s
 
     def blit_world(self, S, im, cx, bottom, h_px, clip):
-        h = snap_h(h_px)
-        if h < 2 * RS or h > 600 * RS:
+        h = int(h_px)                                 # snap_h(h_px), written out: this runs ~180 times a frame
+        if h >= 48:
+            h &= ~1 if h < 96 else ~3 if h < 192 else ~7
+        if h < 2 * RS or h > 600 * RS or bottom - h >= clip:
             return
-        w = max(1, int(im.get_width() * h / im.get_height()))
-        if cx + w < 0 or cx - w > LOW_W or bottom - h >= clip:
+        self.blit_snapped(S, im, cx, bottom, h, clip)
+
+    def blit_snapped(self, S, im, cx, bottom, h, clip):
+        """blit_world once the height is snapped and known to be in range and above the clip line."""
+        iw, ih = im.get_size()
+        w = int(iw * h / ih)
+        if w < 1:
+            w = 1
+        if cx + w < 0 or cx - w > LOW_W:
             return
-        blit_clip(S, self.scaled(im, w, h), cx, bottom, clip)
+        r = self.scache.get((id(im), w, h))
+        if r is None:
+            r = self.scaled(im, w, h)
+        top = bottom - h                              # blit_clip, written out: r is w x h
+        if bottom > clip:
+            vis = int(clip - top)
+            if vis <= 0:
+                return
+            r = r.subsurface((0, 0, w, h if h < vis else vis))
+        S.blit(r, (int(cx - w / 2), int(top)))
 
     def draw_scoreboard(self, S, race, x, y):
         """A dark board: the event on line 1, the race clock in amber on line 2."""
@@ -5797,15 +5855,24 @@ class Render:
         shoe prints and spike marks on the path; tufts, clover and flowers in the grass beside it. `ground` and
         `grass` are the segment's colours before fog; `sky` is the sky's bottom colour, which puddles show in rain."""
         fogc = (200, 202, 205)
+        memo = self.shades
 
         def fogged(col):
             return tuple(int(lerp(col[q], fogc[q], fz)) for q in range(3)) if fz > 0 else col
+
+        def shade(col, f):                  # the module's shade(), remembered: the same few colours every frame
+            r = memo.get((col, f))
+            if r is None:
+                r = memo[(col, f)] = shade_col(col, f)
+            return r
+        xlo, xhi, ylo, yhi = -50 * RS, LOW_W + 50 * RS, -10 * RS, LOW_H + 10 * RS
         for kind, u, var in ds:
             t = ((var * 5) % 8 + 0.5) / 8
-            ss = lerp(s1, s2, t)
-            x = lerp(X1 + u * hw * s1, X2 + u * hw * s2, t)
-            y = lerp(Y1, Y2, t)
-            if not (-50 * RS < x < LOW_W + 50 * RS and -10 * RS < y < LOW_H + 10 * RS):
+            ss = s1 + (s2 - s1) * t                                   # lerp(), written out
+            x0 = X1 + u * hw * s1
+            x = x0 + (X2 + u * hw * s2 - x0) * t
+            y = Y1 + (Y2 - Y1) * t
+            if not (xlo < x < xhi and ylo < y < yhi):
                 continue
             ix, iy = int(x), int(y)
             if kind == "mud":
@@ -5883,17 +5950,30 @@ class Render:
         cut = max(Y1, far_top) > clip + 0.5         # a nearer crest hides part of it
         if cut:
             S.set_clip((0, 0, LOW_W, int(clip) + 1))
+        fill, lo, hi = S.fill, -BIG, BIG              # clamp(), written out below: same values
+        top = Y1 - 0.9 * s1
+        v = 0.07 * s1
+        sw = int(1 if v < 1 else 4 * RS if v > 4 * RS else v)
+        tall = int(Y1 - top)
+        tall = tall if tall > 1 else 1
+        if sw >= 3:
+            dark = self.shades.get((stake, 0.72))
+            if dark is None:
+                dark = self.shades[(stake, 0.72)] = shade(stake, 0.72)
+        if far is not None:
+            j, Xf, Yf, sf = far[:4]
+            hf = c.half[j]
+            v = 0.05 * s1
+            tw = int(1 if v < 1 else 3 * RS if v > 3 * RS else v)
         for side in (-1, 1):
-            bx = clamp(X1 + side * hw * s1, -BIG, BIG)
-            top = Y1 - 0.9 * s1
-            sw = int(clamp(0.07 * s1, 1, 4 * RS))
-            S.fill(stake, (int(bx - sw / 2), int(top), sw, max(1, int(Y1 - top))))
+            v = X1 + side * hw * s1
+            bx = lo if v < lo else hi if v > hi else v
+            fill(stake, (int(bx - sw / 2), int(top), sw, tall))
             if sw >= 3:                             # the stake's shaded side and a cap
-                S.fill(shade(stake, 0.72), (int(bx - sw / 2) + sw - sw // 3, int(top), sw // 3, max(1, int(Y1 - top))))
+                fill(dark, (int(bx - sw / 2) + sw - sw // 3, int(top), sw // 3, tall))
             if far is not None:
-                j, Xf, Yf, sf = far[:4]
-                fx = clamp(Xf + side * c.half[j] * sf, -BIG, BIG)
-                pygame.draw.line(S, tape, (fx, Yf - 0.9 * sf), (bx, top), int(clamp(0.05 * s1, 1, 3 * RS)))
+                v = Xf + side * hf * sf
+                pygame.draw.line(S, tape, (lo if v < lo else hi if v > hi else v, Yf - 0.9 * sf), (bx, top), tw)
         if cut:
             S.set_clip(None)
 
@@ -7616,6 +7696,8 @@ class Game(Render):
         self.world = None
         self.race = None
         self.cache, self.scache, self.rcache = {}, {}, {}
+        self.terr_dark = {}           # path colour -> its darker stripe colour
+        self.shades = {}              # (colour, factor) -> shade(colour, factor), for ground marks and stakes
         self.scache_px = self.rcache_px = 0
         self.inp = {}
         self.msg = ""

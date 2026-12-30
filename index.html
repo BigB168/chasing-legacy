@@ -2,8 +2,16 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cross The Country</title>
+<!-- Add to Home Screen: opens full screen like an app, with the runner icon -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Cross Country">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0e1838">
 <meta name="claude:search" content="Cross The Country: a pixel-art cross country and track game that runs in the browser. In its Chasing Legacy career mode, race as a high school runner through invitationals, state and Nike Cross Nationals, pick track events, get recruited and run NCAA cross country. Includes weekly rankings and an ESPN NEWS screen with the leaderboard week by week. Keyboard controlled, like a retro sports career mode.">
 <style>
 :root{color-scheme:dark;--ink:#f2f0ea;--dim:#a9b0c8;--gold:#ffc400;--panel:#141a33}
@@ -13,9 +21,9 @@ body{color:var(--ink);font:16px/1.5 XCSans,"Arial Black",Arial,sans-serif}
 /* the game fills the whole window: the largest 16:9 picture that fits, black bars elsewhere */
 #frame{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
 #frame.idle{cursor:none}
-#screen{display:block;width:min(100vw,calc(100vh * 16 / 9));height:min(100vh,calc(100vw * 9 / 16));image-rendering:pixelated;outline:none}
+#screen{display:block;width:min(100vw,calc(100vh * 16 / 9));height:min(100vh,calc(100vw * 9 / 16));image-rendering:crisp-edges;image-rendering:pixelated;outline:none}
 @supports (height:100dvh){#screen{width:min(100vw,calc(100dvh * 16 / 9));height:min(100dvh,calc(100vw * 9 / 16))}}
-.cover{position:absolute;inset:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px;text-align:center;background:radial-gradient(circle at 70% 30%,#ffd27a33 0 12%,transparent 13%),linear-gradient(180deg,#0e1838,#3b1f45 60%,#2c5a2e 60%,#24481f)}
+.cover{position:absolute;inset:0;z-index:5;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:max(20px,var(--sat)) max(20px,var(--sar)) max(20px,var(--sab)) max(20px,var(--sal));text-align:center;background:radial-gradient(circle at 70% 30%,#ffd27a33 0 12%,transparent 13%),linear-gradient(180deg,#0e1838,#3b1f45 60%,#2c5a2e 60%,#24481f)}
 .cover[hidden]{display:none}
 .cover h2{margin:0;font-size:clamp(30px,6vw,64px);line-height:1.05;color:var(--gold);text-shadow:3px 3px 0 #000}
 .cover p{margin:0;color:var(--ink);max-width:640px;text-shadow:1px 1px 0 #000}
@@ -27,17 +35,71 @@ button{font:inherit;font-size:17px;min-height:44px;padding:8px 22px;border:3px s
 button:hover{background:#ffd84d}
 button:focus-visible{outline:3px solid #fff;outline-offset:2px}
 button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);box-shadow:none;font-size:14px;min-height:36px;padding:4px 12px}
-#err pre{max-width:100%;max-height:45%;overflow:auto;text-align:left;font:12px/1.4 ui-monospace,Consolas,monospace;background:#000c;padding:10px;border:1px solid #f66;color:#fdd;white-space:pre-wrap}
-.keys{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:4px 0 0;padding:0;list-style:none;max-width:720px}
-.keys li{background:#0009;border:1px solid #ffffff2a;padding:4px 10px;font-size:14px;color:var(--ink)}
-.keys b{color:var(--gold);font-weight:inherit}
+#err pre{user-select:text;-webkit-user-select:text;-webkit-touch-callout:default;max-width:100%;max-height:45%;overflow:auto;text-align:left;font:12px/1.4 ui-monospace,Consolas,monospace;background:#000c;padding:10px;border:1px solid #f66;color:#fdd;white-space:pre-wrap}
+.keys,#touchhelp{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:4px 0 0;padding:0;list-style:none;max-width:720px}
+.keys li,#touchhelp li{background:#0009;border:1px solid #ffffff2a;padding:4px 10px;font-size:14px;color:var(--ink)}
+.keys b,#touchhelp b{color:var(--gold);font-weight:inherit}
+#touchhelp,body.touch #start .keys{display:none}
+body.touch #touchhelp{display:flex}
 /* full-screen button: top-right, fades out while you play until the mouse moves */
 #corner{position:absolute;top:10px;right:10px;z-index:5;transition:opacity .3s}
 #corner.idle{opacity:0;pointer-events:none}
 #corner[hidden]{display:none}
 /* save messages: a small note bottom-left that fades after a few seconds */
-#status{position:absolute;left:12px;bottom:10px;z-index:5;max-width:min(70vw,640px);padding:3px 10px;background:#000b;border:1px solid #ffffff2a;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .4s}
+#status{position:absolute;left:calc(12px + var(--sal));bottom:calc(10px + var(--sab));z-index:5;max-width:min(70vw,640px);padding:3px 10px;background:#000b;border:1px solid #ffffff2a;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .4s}
 #status:empty,#status.gone{opacity:0}
+/* touch controls: only on touch screens (body.touch); each button presses one of the game's keys.
+   Phone or tablet held sideways: [left buttons][game][right buttons], the buttons never on the game.
+   --sal/--sar/--sab/--sat are the notch, rounded corner and home-bar margins the buttons stay inside. */
+:root{--sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px);--sab:env(safe-area-inset-bottom,0px);--sat:env(safe-area-inset-top,0px)}
+#pad,#rotate{display:none}
+body.touch #pad{display:contents}
+body.touch .cover{gap:10px}
+body.touch #frame{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+body.touch #frame{--cell:clamp(44px,4.8vw,56px);--gap:2px;--cluster:calc(var(--cell) * 3 + var(--gap) * 2);--colw:calc(var(--cluster) + 8px)}
+body.touch #screen{flex:none;height:auto;aspect-ratio:16/9;width:min(calc(100vw - var(--colw) * 2 - var(--sal) - var(--sar)),calc((100vh - var(--sab)) * 16 / 9))}
+@supports (height:100dvh){body.touch #screen{width:min(calc(100vw - var(--colw) * 2 - var(--sal) - var(--sar)),calc((100dvh - var(--sab)) * 16 / 9))}}
+#padL,#padR{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;flex:1 0 var(--colw);align-self:stretch;padding:4px 4px calc(4px + var(--sab))}
+#padL{order:-1;padding-left:calc(4px + var(--sal))}
+#padR{order:1;padding-right:calc(4px + var(--sar))}
+.pb{min-width:44px;min-height:44px;padding:0;border:2px solid var(--gold);background:#141a33cc;color:var(--gold);box-shadow:none;font-size:15px;letter-spacing:1px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.pb:hover{background:#141a33cc}
+.pb.on{background:var(--gold);color:#111}
+.dpad{display:grid;grid-template-columns:repeat(3,var(--cell));grid-template-rows:repeat(3,var(--cell));gap:var(--gap)}
+.dpad .pb::before{content:'';display:block;width:42%;height:42%;margin:auto;background:currentColor;clip-path:polygon(50% 8%,94% 86%,6% 86%)}
+.dpad [data-k=down]::before{transform:rotate(180deg)}
+.dpad [data-k=left]::before{transform:rotate(-90deg)}
+.dpad [data-k=right]::before{transform:rotate(90deg)}
+.dpad [data-k=up]{grid-area:1/2}
+.dpad [data-k=left]{grid-area:2/1}
+.dpad [data-k=right]{grid-area:2/3}
+.dpad [data-k=down]{grid-area:3/2}
+#padR .pb{width:calc(var(--cell) * 2.6)}
+#padR [data-k=ok]{min-height:calc(var(--cell) * 1.2)}
+#padR .pb.kick{width:calc(var(--cell) * 2.3);height:calc(var(--cell) * 2.3);border-radius:50%;font-size:18px}
+#padL .pb.wide{width:var(--cluster);font-size:14px}
+/* KEYS: the letter shortcuts, over the game until one is picked */
+#keysPanel{position:fixed;inset:0;z-index:15;display:flex;align-items:center;justify-content:center;padding:8px calc(8px + var(--sar)) calc(8px + var(--sab)) calc(8px + var(--sal));background:#000a}
+#keysPanel[hidden]{display:none}
+#keysPanel .kbox{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px;width:min(720px,100%);max-height:100%;overflow:auto;padding:10px;background:var(--panel);border:2px solid var(--gold)}
+#keysPanel button{min-height:44px;padding:4px 10px;font-size:14px;text-align:left;background:#0e1430;color:var(--ink);border:2px solid #ffffff33;box-shadow:none;touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+#keysPanel button b{color:var(--gold);font-weight:inherit;margin-right:6px}
+#keysPanel button.close{text-align:center;color:var(--gold);border-color:var(--gold)}
+/* the box the on-screen keyboard types into: invisible, 16px so iPhones do not zoom in */
+#kbInput{position:absolute;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px;pointer-events:none}
+/* phone held upright: ask for sideways */
+#rotate{position:fixed;inset:0;z-index:20;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:linear-gradient(180deg,#0e1838,#3b1f45)}
+#rotate b{font-size:56px;line-height:1;color:var(--gold)}
+#rotate p{margin:0;font-size:20px;text-shadow:1px 1px 0 #000}
+@media (orientation:portrait) and (max-width:599px){body.touch #rotate{display:flex}}
+/* tablet held upright: the game across the top, the buttons in one row under it */
+@media (orientation:portrait) and (min-width:600px){
+  body.touch #frame{--cell:60px;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr;align-items:center;justify-items:center;padding-top:var(--sat)}
+  body.touch #screen{grid-column:1 / 3;grid-row:1;width:100vw}
+  body.touch #padL,body.touch #padR{grid-row:2;align-self:stretch;gap:24px}
+  body.touch #padL{grid-column:1}
+  body.touch #padR{grid-column:2}
+}
 </style>
 </head>
 <body>
@@ -67,7 +129,17 @@ button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);
       <li><b>Esc</b> back / save &amp; quit</li>
       <li><b>Two players:</b> W/A/S/D + Left Shift vs arrows + Space</li>
     </ul>
+    <ul id="touchhelp">
+      <li><b>&#x25B2;&#xFE0E; &#x25BC;&#xFE0E;</b> effort and menus</li>
+      <li><b>&#x25C0;&#xFE0E; &#x25B6;&#xFE0E;</b> steer and change</li>
+      <li><b>OK</b> select</li>
+      <li><b>BACK</b> back / save &amp; quit</li>
+      <li><b>KICK</b> hold to kick</li>
+      <li><b>KEYS</b> shortcuts</li>
+      <li><b>&#x2328;&#xFE0E; TYPE</b> type your name</li>
+    </ul>
     <p class="hint" id="fshint"></p>
+    <p class="hint" id="homehint" hidden>For full screen: tap Share, then Add to Home Screen.</p>
   </div>
   <div class="cover" id="err" hidden>
     <h2 style="font-size:32px">The game hit an error</h2>
@@ -77,6 +149,26 @@ button.ghost{background:#141a33cc;color:var(--ink);border:2px solid var(--gold);
   </div>
   <div id="corner"><button class="ghost" id="fs">Full screen</button></div>
   <div id="status" aria-live="polite"></div>
+  <div id="keysPanel" hidden><div class="kbox" role="menu" aria-label="Letter shortcuts"></div></div>
+  <input id="kbInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="Type" tabindex="-1">
+  <div id="rotate"><b aria-hidden="true">&#x21BB;</b><p>Turn your phone sideways to play.</p></div>
+  <div id="pad">
+    <div id="padL">
+      <button class="pb wide" id="keysBtn" tabindex="-1" aria-haspopup="true">KEYS</button>
+      <div class="dpad">
+        <button class="pb" data-k="up" aria-label="Up" tabindex="-1"></button>
+        <button class="pb" data-k="left" aria-label="Left" tabindex="-1"></button>
+        <button class="pb" data-k="right" aria-label="Right" tabindex="-1"></button>
+        <button class="pb" data-k="down" aria-label="Down" tabindex="-1"></button>
+      </div>
+      <button class="pb wide" id="kbBtn" tabindex="-1" aria-label="Type with the keyboard">&#x2328;&#xFE0E; TYPE</button>
+    </div>
+    <div id="padR">
+      <button class="pb" data-k="back" tabindex="-1">BACK</button>
+      <button class="pb" data-k="ok" tabindex="-1">OK</button>
+      <button class="pb kick" data-k="kick" tabindex="-1">KICK</button>
+    </div>
+  </div>
 </div>
 <script>
 {
@@ -245,19 +337,119 @@ const SPECIAL = { Enter: [13, '\r'], Escape: [27, '\x1b'], ' ': [32, ' '], Space
   Backspace: [8, '\b'], ArrowUp: [1073741906, ''], ArrowDown: [1073741905, ''], ArrowLeft: [1073741904, ''], ArrowRight: [1073741903, ''] };
 const BY_CODE = { ShiftLeft: [1073742049, ''], ShiftRight: [1073742053, ''] };   // the two Shift keys are different buttons
 const keyInfo = e => BY_CODE[e.code] || SPECIAL[e.key] || (e.key.length === 1 ? [e.key.toLowerCase().charCodeAt(0), e.key] : null);
+const pushKey = (code, uni) => KQ.push(768 + '\t' + code + '\t' + MODS + '\t' + uni);
+// A key goes down: held from now on, and one key press for the game unless it was already held.
+function keyDown(code, uni) {
+  if (!running) return;
+  if (!HELD.has(code)) pushKey(code, uni);
+  HELD.add(code);
+}
+function keyUp(code) { HELD.delete(code); }
+function tapKey(code, uni) { if (running) pushKey(code, uni); }      // one key press, nothing held
 addEventListener('keydown', e => {
-  if (!running || e.ctrlKey || e.metaKey) return;
+  if (!running || e.ctrlKey || e.metaKey || e.target.id === 'kbInput') return;   // the typing box sends its own keys
   const k = keyInfo(e); if (!k) return;
   e.preventDefault();
   MODS = (e.shiftKey ? 1 : 0) | (e.altKey ? 256 : 0);
-  HELD.add(k[0]);
-  if (!e.repeat) KQ.push(768 + '\t' + k[0] + '\t' + MODS + '\t' + k[1]);
+  if (e.repeat) { HELD.add(k[0]); return; }
+  HELD.delete(k[0]);                 // a fresh press is always a new key press
+  keyDown(k[0], k[1]);
 });
 addEventListener('keyup', e => {
-  const k = keyInfo(e); if (k) HELD.delete(k[0]);
+  if (e.target.id === 'kbInput') return;
+  const k = keyInfo(e); if (k) keyUp(k[0]);
   MODS = (e.shiftKey ? 1 : 0) | (e.altKey ? 256 : 0);
 });
-addEventListener('blur', () => { HELD.clear(); MODS = 0; });
+
+// ===================================================================== touch controls
+// On a touch screen the buttons around the game press the same keys the keyboard does.
+// ?touch=1 / ?touch=0 in the address forces them on or off.
+const QS = new URLSearchParams(location.search);
+const TOUCH = QS.get('touch') === '1' ||
+  (QS.get('touch') !== '0' && matchMedia('(pointer: coarse)').matches && matchMedia('(hover: none)').matches);
+document.body.classList.toggle('touch', TOUCH);
+document.getElementById('play').textContent = TOUCH ? 'Tap to play' : 'Click to play';
+// Safari on an iPhone or iPad cannot go full screen; a home-screen icon can (navigator.standalone exists only there).
+document.getElementById('homehint').hidden = navigator.standalone !== false;
+const KEY = { up: 1073741906, down: 1073741905, left: 1073741904, right: 1073741903, ok: 13, back: 27, kick: 32, tab: 9, bksp: 8 };
+const UNI = { 13: '\r', 27: '\x1b', 32: ' ', 9: '\t', 8: '\b' };
+const touches = new Map();           // finger (pointer id) -> the button it holds
+function releaseAll() {              // let go of everything: no key may stay stuck down
+  HELD.clear(); MODS = 0; touches.clear();
+  for (const b of document.querySelectorAll('.pb.on')) b.classList.remove('on');
+}
+for (const b of document.querySelectorAll('.pb[data-k]')) {
+  const code = KEY[b.dataset.k];
+  b.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { b.setPointerCapture(e.pointerId); } catch (err) {}     // keeps the key down if the finger slides off
+    touches.set(e.pointerId, b);
+    b.classList.add('on');
+    keyDown(code, UNI[code] || '');
+  });
+  const lift = e => {
+    if (touches.get(e.pointerId) !== b) return;
+    touches.delete(e.pointerId);
+    for (const other of touches.values()) if (other === b) return;   // another finger still holds it
+    b.classList.remove('on');
+    keyUp(code);
+  };
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(t, lift);
+  b.addEventListener('contextmenu', e => e.preventDefault());
+}
+const byId = id => document.getElementById(id);   // ($ is defined further down the page)
+// KEYS: a panel of the letter shortcuts; a tap sends that key once and closes it.
+const SHORTCUTS = [['y', 'Y', 'yes'], ['n', 'N', 'no / ESPN news'], ['r', 'R', 'rankings'], ['o', 'O', 'recruiting'],
+  ['h', 'H', 'honors'], ['b', 'B', 'record book'], ['l', 'L', 'look'], ['g', 'G', 'shoes'], ['c', 'C', 'charts'],
+  ['a', 'A', 'achievements'], ['q', 'Q', 'quick-sim / quit'], ['p', 'P', 'pause'], ['tab', 'Tab', '']];
+const keysPanel = byId('keysPanel'), kbox = keysPanel.firstElementChild;
+for (const [letter, cap, what] of SHORTCUTS) {
+  const b = document.createElement('button');
+  b.dataset.letter = letter; b.tabIndex = -1; b.setAttribute('role', 'menuitem');
+  b.innerHTML = '<b></b>'; b.firstChild.textContent = cap;
+  if (what) b.append(' ' + what);
+  b.addEventListener('click', () => {
+    keysPanel.hidden = true;
+    if (letter === 'tab') tapKey(KEY.tab, '\t'); else tapKey(letter.charCodeAt(0), letter);
+  });
+  kbox.append(b);
+}
+const closeBtn = document.createElement('button');
+closeBtn.className = 'close'; closeBtn.textContent = 'Close'; closeBtn.tabIndex = -1;
+closeBtn.addEventListener('click', () => { keysPanel.hidden = true; });
+kbox.append(closeBtn);
+keysPanel.addEventListener('click', e => { if (e.target === keysPanel) keysPanel.hidden = true; });   // tap outside
+byId('keysBtn').addEventListener('click', () => { keysPanel.hidden = !keysPanel.hidden; });
+
+// The keyboard button opens the phone's own keyboard. What is typed goes to the game as key presses.
+// The box always holds one space, so Backspace still has something to delete (and is seen) when it looks empty.
+const kbInput = byId('kbInput'), SENT = ' ';
+kbInput.value = SENT;
+kbInput.addEventListener('input', () => {
+  const v = kbInput.value;
+  if (v.length < SENT.length) tapKey(KEY.bksp, '\b');
+  else for (const ch of v.slice(SENT.length)) tapKey(ch.toLowerCase().charCodeAt(0), ch);
+  kbInput.value = SENT;
+});
+const BOX_KEYS = { Enter: [KEY.ok, '\r'], Escape: [KEY.back, '\x1b'], Tab: [KEY.tab, '\t'], ArrowUp: [KEY.up, ''],
+  ArrowDown: [KEY.down, ''], ArrowLeft: [KEY.left, ''], ArrowRight: [KEY.right, ''] };
+kbInput.addEventListener('keydown', e => {           // keys that type nothing (a keyboard plugged into an iPad, or Return)
+  const k = BOX_KEYS[e.key]; if (!k) return;
+  e.preventDefault();
+  tapKey(k[0], k[1]);
+  if (e.key === 'Enter' || e.key === 'Escape') kbInput.blur();
+});
+byId('kbBtn').addEventListener('click', () => {
+  keysPanel.hidden = true;
+  if (document.activeElement === kbInput) { kbInput.blur(); return; }      // a second tap puts the keyboard away
+  kbInput.value = SENT;
+  kbInput.focus({ preventScroll: true });
+  kbInput.setSelectionRange(SENT.length, SENT.length);
+});
+
+addEventListener('blur', releaseAll);
+addEventListener('pagehide', releaseAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
 
 // ===================================================================== page bits
 const $ = id => document.getElementById(id);
@@ -297,7 +489,7 @@ document.addEventListener('fullscreenchange', () => {
 });
 $('fs').addEventListener('click', () => { toggleFS(); $('screen').focus({ preventScroll: true }); });
 $('corner').hidden = !canFS;
-$('fshint').textContent = !canFS ? '' : lockable
+$('fshint').textContent = !canFS ? '' : TOUCH ? 'The game opens in full screen.' : lockable
   ? 'The game opens in full screen. Hold Esc to leave full screen; the button in the top-right corner switches it back on.'
   : 'The game opens in full screen. Esc leaves full screen; the button in the top-right corner switches it back on.';
 // While you play, the mouse pointer and the full-screen button hide until the mouse moves.
@@ -509,9 +701,10 @@ async function boot() {
     py.globals.set('SAVE_B64', save.data || '');
     py.globals.set('EXTRAS_JSON', extrasGet() || '');
     py.runPython(BOOT);
+    if (QS.get('test') === '1') window.__py = py;      // lets the page tests read the game
     const frame = py.globals.get('frame');
     step('Ready', 100);
-    $('saveinfo').textContent = save.data ? 'Saved career found in ' + save.where + '. Pick Continue Career on the title screen.' : 'No saved career yet. Pick New Career to start.';
+    $('saveinfo').textContent = save.data ? 'Saved career found in ' + save.where + '. Pick Chasing Legacy: Continue on the title screen.' : 'No saved career yet. Pick Chasing Legacy: New Career to start.';
     if (save.warn) status(save.warn);
     else status(SAVE.cloud ? 'Saves go to your Claude account.' : 'Saves go to this browser.');
     $('loading').hidden = true;

@@ -227,8 +227,22 @@ class transform:
             s._w, s._h, s._alpha, s._owned = w, h, src._alpha, True
             s._sid = _sized(src._sid, w, h, 1 if src._alpha else 0)
             return s
+        if dest is display._surf:   # the game's last step each frame: enlarge its picture into the window
+            return transform._present(src, dest)
         _scale(src._sid, dest._sid, w, h)
         return dest
+
+    @staticmethod
+    def _present(src, win):
+        # The page's canvas is made the picture's own size once, then each frame is a plain copy: the browser
+        # enlarges the canvas on screen (CSS, sharp pixels), which costs nothing, instead of a 2x redraw every frame.
+        if (win._w, win._h) != (src._w, src._h):
+            old = win._sid
+            win._sid = _main(src._w, src._h)
+            win._w, win._h = src._w, src._h
+            _free(old)
+        _blit(win._sid, src._sid, 0, 0, 0, 0, src._w, src._h)
+        return win
 
 
 # ------------------------------------------------------------------ font

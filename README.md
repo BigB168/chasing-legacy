@@ -7,9 +7,17 @@ Race, train, chase records, get recruited and sign with a college.
 
 **https://bigb168.github.io/chasing-legacy/**
 
-- It runs in your web browser; Chrome works best. The first visit downloads about 14 MB.
-- Click **Click to play** and the game goes full screen. In Chrome, hold **Esc** to leave full screen.
-- Your career saves in your browser on that computer.
+- It runs in your web browser; on a computer, Chrome works best. The first visit downloads about 14 MB.
+- On a computer, click **Click to play** and the game goes full screen. In Chrome, hold **Esc** to leave full screen.
+- Your career saves in your browser on that device.
+
+### On an iPhone or iPad
+
+- Open the link in Safari, tap **Share**, then **Add to Home Screen**. Start the game from its new icon and it fills the whole screen.
+- Hold an iPhone sideways. An iPad works either way; held upright, the buttons sit under the game.
+- The buttons press the game's keys: ▲ ▼ effort and menus, ◀ ▶ steer and change options, **OK** select, **BACK** back and pause, **KICK** (hold) kick, **KEYS** the letter shortcuts (ESPN news, rankings, shoes and the rest), **⌨ TYPE** the keyboard, for typing your name.
+- The game on your home screen keeps its own save, apart from Safari's, so stick to one of them.
+- Two Players needs a keyboard.
 
 ## Ways to play
 
