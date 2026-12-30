@@ -6453,6 +6453,7 @@ REC_FIRST_YEAR, REC_LAST_YEAR = 1990, 2025
 REC_GROW_HS = {9: 27.5, 10: 17.0, 11: 7.5, 12: 0.0}
 REC_GROW_COL = 4.5
 REC_MARGIN = {"school": -2.0, "state": 7.0, "nat": 7.0, "cschool": -2.5, "conf": 5.0, "coll": 4.5}
+REC_ABOVE_NOW = 2.0     # a record is made at least this much better than its best runner runs today (a senior)
 REC_WX = dict(kind="cloudy", temp=60, wind=0.0, wdir=0.0)     # the neutral day records are made for
 REC_LABEL = {"school": "SCHOOL RECORD", "meet": "MEET RECORD", "state": "STATE RECORD", "nat": "NATIONAL HS RECORD",
              "conf": "CONFERENCE RECORD", "coll": "COLLEGIATE RECORD"}
@@ -9590,14 +9591,19 @@ class Game(Render):
                 recs = [r for r, _ in w.all_col()]
         return [r for r in recs if not r["pl"]]
 
-    def rec_base(self, lvl, ev=None):
+    def rec_base(self, lvl, ev=None, grown=True):
         """Best AI rating (event rating for a track event) in a record level's population, ai_off included,
-        each runner taken at what they should grow into before leaving the phase (see rec_proj)."""
+        each runner taken at what they should grow into before leaving the phase (see rec_proj), or as they
+        run today with grown=False (None then for an empty population)."""
         off = self.world.d.get("ai_off", 0.0)
         ph = self.rec_phase()
-        vals = [ev_rating(rec_proj(r, ph) + off, r["sp"], ev) if ev else rec_proj(r, ph) + off
-                for r in self.rec_pool(lvl)]
-        return max(vals) if vals else self.C["rating"]
+        vals = []
+        for r in self.rec_pool(lvl):
+            base = (rec_proj(r, ph) if grown else r["r"]) + off
+            vals.append(ev_rating(base, r["sp"], ev) if ev else base)
+        if vals:
+            return max(vals)
+        return self.C["rating"] if grown else None
 
     def rec_ident(self, lvl):
         c = self.C
@@ -9618,6 +9624,9 @@ class Game(Render):
             marg = REC_MARGIN["cschool" if ph == "COL" and lvl == "school" else lvl]
             rng = self.rec_rng(rec_key(ph, lvl, self.rec_ident(lvl), sea, evk))
             R = self.rec_base(lvl, ev) + marg + rng.uniform(0, 2)
+            now = self.rec_base(lvl, ev, grown=False)
+            if now is not None:
+                R = max(R, now + REC_ABOVE_NOW)         # a senior has no growing left: still faster than them
             if cap is not None:
                 R = min(R, cap)
             out[lvl] = cap = R
